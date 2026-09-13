@@ -3495,6 +3495,157 @@ class GraphExtractorTest {
   }
 
   @Test
+  void namedArgumentFlowsFromValueNotTheArgumentName() {
+    // Kotlin: `f(x, ignoreCase = true)` —— 具名实参的 VALUE_ARGUMENT 直接子节点是
+    // VALUE_ARGUMENT_NAME + EQ + 表达式（没有 VALUE_ARGUMENT 包装）。
+    // 回归：对整棵子树取值会深度优先命中 VALUE_ARGUMENT_NAME 里的名字（它没有 occurrence），
+    // 于是取值落空或取到名字本身，`true` 这个字面量永远没有 FLOWS 出边（实测 okhttp
+    // CallServerInterceptor 的 `"upgrade".equals(…, ignoreCase = true)`）。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 4);
+    call.range = new ScipRange(4, 0, 4, 30);
+    call.children.add(node("OPERATION_REFERENCE", 4, ref("pkg/A#g().", "IdentifierFunction", 4)));
+    SyntaxTree.Node argList = node("VALUE_ARGUMENT_LIST", 4);
+    // 第一个实参：普通位置实参 x
+    SyntaxTree.Node va0 = node("VALUE_ARGUMENT", 4);
+    va0.range = new ScipRange(4, 2, 4, 3);
+    SyntaxTree.Node xRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occX = ref("pkg/A#x.", "IdentifierConstant", 4);
+    occX.range = new ScipRange(4, 2, 4, 3);
+    xRef.children.add(node("IDENTIFIER", 4, occX));
+    va0.children.add(xRef);
+    argList.children.add(va0);
+    argList.children.add(node("COMMA", 4));
+    // 第二个实参：具名 ignoreCase = true
+    SyntaxTree.Node va1 = node("VALUE_ARGUMENT", 4);
+    va1.range = new ScipRange(4, 5, 4, 29);
+    SyntaxTree.Node vaName = node("VALUE_ARGUMENT_NAME", 4);
+    vaName.children.add(node("REFERENCE_EXPRESSION", 4).children.isEmpty()
+        ? node("IDENTIFIER", 4) : node("IDENTIFIER", 4));
+    va1.children.add(vaName);
+    va1.children.add(node("EQ", 4));
+    SyntaxTree.Node boolConst = node("BOOLEAN_CONSTANT", 4);
+    boolConst.range = new ScipRange(4, 25, 4, 29);
+    boolConst.children.add(node("true", 4));
+    va1.children.add(boolConst);
+    argList.children.add(va1);
+    call.children.add(argList);
+    body.children.add(call);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#g().", info(SymbolInformation.Kind.Method, "g"));
+    symbols.put("pkg/A#x.", info(SymbolInformation.Kind.Field, "x"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    // `true` 字面量应有 FLOWS 出边，指向它的具名实参槽 ignoreCase。
+    // 按 kind 选而非按 name：测试的 extractor 没有源码文本，字面量 name 会是空串。
+    List<Map<String, Object>> lits =
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .filter(v -> GraphModel.VALUE_KIND_LITERAL.equals(v.get("kind")))
+            .toList();
+    assertEquals(1, lits.size(), "the `true` literal node exists: " + nodesOf(sink, GraphModel.LABEL_VALUE));
+    String trueId = String.valueOf(lits.get(0).get("_id"));
+    List<Map<String, Object>> out =
+        edgesOf(sink, GraphModel.REL_FLOWS).stream()
+            .filter(e -> trueId.equals(e.get("_from")))
+            .toList();
+    assertFalse(out.isEmpty(), "`true` must have a FLOWS out-edge (was orphaned before the fix)");
+    String dest = String.valueOf(out.get(0).get("_to"));
+    // 落在**第二个**（具名那个）实参槽上，而不是第一个位置实参 x 的槽。
+    // 槽名本身(`#1`)由被调函数形参解析决定，此处 fixture 未提供形参名——
+    // 命名一致性另有 calledParamSlotNamingIsConsistent 覆盖，这里只验证取值落点正确。
+    List<Map<String, Object>> slots =
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .filter(v -> GraphModel.VALUE_KIND_CALLED_PARAM.equals(v.get("kind")))
+            .toList();
+    assertEquals(2, slots.size(), "two CALLED_PARAM slots");
+    assertEquals(
+        String.valueOf(slots.get(1).get("_id")),
+        dest,
+        "`true` flows into the named argument's slot (index 1), not the positional one");
+  }
+
+  @Test
+  void argumentSlotsInterleaveWithArgumentReadsOnNextChain() {
+    // Kotlin: `f(a, b)` —— NEXT 应是 `a 读 → a 槽 → b 读 → b 槽 → 调用 → 返回`，
+    // 而不是"全部实参读 → 全部槽"。这样 实参→槽 的 FLOWS 两端在 NEXT 上也相邻，
+    // 前端"有 FLOWS 就不画 NEXT"的去重规则让两条边完全重合。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 4);
+    call.range = new ScipRange(4, 0, 4, 8);
+    call.children.add(node("OPERATION_REFERENCE", 4, ref("pkg/A#g().", "IdentifierFunction", 4)));
+    SyntaxTree.Node argList = node("VALUE_ARGUMENT_LIST", 4);
+    SyntaxTree.Node va0 = node("VALUE_ARGUMENT", 4);
+    va0.range = new ScipRange(4, 2, 4, 3);
+    SyntaxTree.Node aRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occA = ref("pkg/A#a.", "IdentifierConstant", 4);
+    occA.range = new ScipRange(4, 2, 4, 3);
+    aRef.children.add(node("IDENTIFIER", 4, occA));
+    va0.children.add(aRef);
+    argList.children.add(va0);
+    argList.children.add(node("COMMA", 4));
+    SyntaxTree.Node va1 = node("VALUE_ARGUMENT", 4);
+    va1.range = new ScipRange(4, 5, 4, 6);
+    SyntaxTree.Node bRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occB = ref("pkg/A#b.", "IdentifierConstant", 4);
+    occB.range = new ScipRange(4, 5, 4, 6);
+    bRef.children.add(node("IDENTIFIER", 4, occB));
+    va1.children.add(bRef);
+    argList.children.add(va1);
+    call.children.add(argList);
+    body.children.add(call);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#g().", info(SymbolInformation.Kind.Method, "g"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+    symbols.put("pkg/A#b.", info(SymbolInformation.Kind.Field, "b"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    java.util.function.BiPredicate<String, String> next =
+        (f, t) -> nexts.stream().anyMatch(e -> f.equals(e.get("_from")) && t.equals(e.get("_to")));
+
+    String aRead = "kotest::Foo.kt#4:2:FIELD";
+    String bRead = "kotest::Foo.kt#4:5:FIELD";
+    // 槽 id 形如 `...::4:2:0:<sym>`（argIndex 前缀）—— 按 name 取，避免写死符号。
+    List<Map<String, Object>> slots =
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .filter(v -> GraphModel.VALUE_KIND_CALLED_PARAM.equals(v.get("kind")))
+            .toList();
+    assertEquals(2, slots.size(), "two CALLED_PARAM slots");
+    String slot0 = String.valueOf(slots.get(0).get("_id"));
+    String slot1 = String.valueOf(slots.get(1).get("_id"));
+
+    assertTrue(next.test(aRead, slot0), "arg0 read → its slot");
+    assertTrue(next.test(slot0, bRead), "slot0 → arg1 read (interleaved, not batched)");
+    assertTrue(next.test(bRead, slot1), "arg1 read → its slot");
+  }
+
+  @Test
   void operatorNodeIsNotMarkedReadSoFlowsInvariantHolds() {
     // 运算符节点是 FLOWS 的目标。若标 access=read，会撞上 flowsNeverTargetsAReadNode
     // 那条"数据流不得流向读取点"的不变量——故记作 operand（既非读也非写，是值的合成点）。

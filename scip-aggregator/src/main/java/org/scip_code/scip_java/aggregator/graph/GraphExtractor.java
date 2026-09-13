@@ -321,6 +321,14 @@ public final class GraphExtractor {
    * 依赖子节点 walk 时登记的返回槽——enter 阶段子节点还没走，会取到错 id。
    */
   private final Deque<String> pendingOperatorIds = new ArrayDeque<>();
+  /**
+   * 调用实参节点 → 其 CALLED_PARAM 槽事件，按调用嵌套用 Deque 配对。
+   *
+   * <p>槽的入链时机从"整次调用 exit"提前到"该实参子树 exit"，使 NEXT 成为
+   * `实参读 → 它的槽 → 下一个实参读 → 它的槽` 的交替序列（详见 enterInvocation）。
+   * 用 {@link java.util.IdentityHashMap} 而非普通 Map：实参节点对象是身份标识，不能按 equals 归类。
+   */
+  private final Deque<java.util.Map<SyntaxTree.Node, EventRef>> pendingArgSlots = new ArrayDeque<>();
 
   /** 在并入一个位于 {@code line} 的新事件前，先把行号更小的延迟"写"入链（同语句更后的读不受影响）。 */
   private void flushLocalWrites(String file, int line) {
@@ -1508,6 +1516,16 @@ public final class GraphExtractor {
       for (LocalWrite w : pendingPostfixWrites) appendChainEvent(file, w.id, w.label, w.line);
       pendingPostfixWrites.clear();
     }
+    // 实参槽：该实参子树已走完（其中的读取都已入链），立刻把它的 CALLED_PARAM 槽接上，
+    // 再轮到下一个实参。于是 NEXT 是 `实参读 → 它的槽 → 下一个实参读 → …`，实参→槽 的
+    // FLOWS 与 NEXT 重合（见 enterInvocation 与前端的 FLOWS 优先展示规则）。
+    if (!pendingArgSlots.isEmpty()) {
+      for (java.util.Map<SyntaxTree.Node, EventRef> m : pendingArgSlots) {
+        EventRef slot = m.remove(node);
+        if (slot != null) appendChainEvent(file, slot.id, slot.label, rangeLine(node));
+      }
+      while (!pendingArgSlots.isEmpty() && pendingArgSlots.peekLast().isEmpty()) pendingArgSlots.pollLast();
+    }
     // 运算符收尾：子节点（操作数）已走完，此刻取各操作数的值才准——尤其是调用表达式，
     // 其 `:CALLED_RETURN` 后缀依赖子节点 walk 时登记的返回槽。
     if (isOperatorKind(node.kind) && !pendingOperatorIds.isEmpty()) {
@@ -2073,6 +2091,27 @@ public final class GraphExtractor {
     return null;
   }
 
+  /**
+   * 具名实参 {@code f(name = expr)} 里 {@code expr} 的取值 id。
+   *
+   * <p>具名实参的 {@code VALUE_ARGUMENT} 直接子节点是 {@code VALUE_ARGUMENT_NAME} + {@code EQ}
+   * + 表达式（无 {@code VALUE_ARGUMENT} 包装），故 {@link #resultValueRuntimeId} 对整棵子树
+   * 取值会命中 {@code VALUE_ARGUMENT_NAME} 里的名字引用（那是个无 occurrence 的 IDENTIFIER，
+   * 取不到值），最终落到 {@code firstValueReference} 的**深度优先第一个引用** —— 也就是名字
+   * 本身。必须显式剥掉名字与等号，只对真正的值表达式取值。
+   */
+  private String namedArgumentValueId(String file, SyntaxTree.Node arg) {
+    SyntaxTree.Node value = null;
+    for (SyntaxTree.Node c : arg.children) {
+      if (c == null || c.kind == null) continue;
+      if (c.kind.equals("VALUE_ARGUMENT_NAME") || c.kind.equals("EQ") || c.kind.equals("WHITE_SPACE")) {
+        continue;
+      }
+      value = c;
+    }
+    return value == null ? null : resultValueRuntimeId(file, value);
+  }
+
   private static SyntaxTree.OccurrenceData firstValueReference(SyntaxTree.Node subtree) {
     for (SyntaxTree.OccurrenceData occ : subtree.occurrences) {
       if (occ.role == 0 && valueKindFor(occ.syntaxKind) != null) return occ;
@@ -2208,6 +2247,11 @@ public final class GraphExtractor {
     // （exit 顺序在实参子表达式读取之后），保证执行序 ...→实参求值→实参槽→调用→返回→...。
     java.util.List<EventRef> callChain = new ArrayList<>();
     List<SyntaxTree.Node> args = argumentNodes(node);
+    // 实参槽按"实参子树 exit 时"逐个入链（见 exit），于是 NEXT 是
+    // `实参读 → 它的槽 → 下一个实参读 → 它的槽` 交替序列，而不是"全部实参读 → 全部槽"。
+    // 这样 实参 → 槽 的 FLOWS 两端在 NEXT 上也相邻，前端"有 FLOWS 就不画 NEXT"的去重规则
+    // 让两条边完全重合，不再有多余的时序边。
+    java.util.Map<SyntaxTree.Node, EventRef> slotByArgNode = new java.util.IdentityHashMap<>();
     // 被调函数按序的形参符号（用于让实参槽 symbol 与被调函数的形参一致，从 symbol 即知"哪个函数的哪个参数"）
     java.util.List<String> calleeParamSyms = paramsByMethod.get(symbol); // 项目内真实形参符号
     java.util.List<String> calleeParamNames = paramNamesOf(symbol);       // 形参名（项目内或外部签名解析）
@@ -2242,11 +2286,14 @@ public final class GraphExtractor {
       argProps.put("colEnd", rangeColEnd(arg));
       argProps.put("kind", GraphModel.VALUE_KIND_CALLED_PARAM);
       writer.addNode(GraphModel.LABEL_VALUE, valueId, argProps);
-      callChain.add(new EventRef(valueId, GraphModel.LABEL_VALUE));
+      // 槽**不进 callChain**：它已在 enterInvocation 里经 pendingArgSlots 登记，会在该实参
+      // 子树 exit 时入链。留在 callChain 会导致 exit 时再入一次（重复的 NEXT 边）。
+      slotByArgNode.put(arg, new EventRef(valueId, GraphModel.LABEL_VALUE));
       writer.addEdge(GraphModel.REL_ARG_OF, GraphModel.LABEL_VALUE, valueId, GraphModel.LABEL_CALLED_METHOD, id);
       // The argument expression's value flows into this call slot.
       // 源取"表达式的值"：`f(c.d)` 的值是成员 d，不是接收者 c（见 resultValueRuntimeId）。
-      String argSourceId = resultValueRuntimeId(file, arg);
+      // 具名实参 `f(name = expr)` 要剥掉名字与等号，否则取值会命中名字本身。
+      String argSourceId = namedArgumentValueId(file, arg);
       if (argSourceId != null && !argSourceId.equals(valueId)) {
         writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, argSourceId, GraphModel.LABEL_VALUE, valueId);
       }
@@ -2257,6 +2304,8 @@ public final class GraphExtractor {
     // 实参槽之后入链调用本身。
     callChain.add(new EventRef(id, GraphModel.LABEL_CALLED_METHOD));
     pendingCallChains.push(callChain);
+    // 登记"实参节点 → 它的槽"，供 exit 在该实参子树走完后立即把槽入链。
+    if (!slotByArgNode.isEmpty()) pendingArgSlots.add(slotByArgNode);
 
     // Cross-method param binding: arg slot i → callee's i-th parameter declaration.
     if (symbols.containsKey(symbol)) {
