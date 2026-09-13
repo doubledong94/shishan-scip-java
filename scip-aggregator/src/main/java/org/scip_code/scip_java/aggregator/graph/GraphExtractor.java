@@ -127,7 +127,6 @@ public final class GraphExtractor {
   // Last-write data-flow scopes: one frame per method / per condition branch. Branch entry copies
   // the parent's last-write state; on condition exit the union of all branches' writes is merged
   // back (may-analysis), mirroring the old viewer's DataFlowVisitor block scoping.
-  private final Deque<Scope> scopeStack = new ArrayDeque<>();
   // Runtime ids that are assignment targets (writes).
   private final java.util.Set<String> writeRuntimeIds = new java.util.HashSet<>();
   /**
@@ -143,32 +142,26 @@ public final class GraphExtractor {
   // 赋值语句末行，emitReferenceValues 用它冲排(缺省回退 LHS 行)。
   private final java.util.Map<String, Integer> writeFlushLines = new java.util.HashMap<>();
 
-  /** A data-flow scope: symbol → set of possible last-write runtime ids, plus reads with no source. */
-  private static final class Scope {
-    final Map<String, java.util.Set<String>> lastWrites = new java.util.HashMap<>();
-    /** Runtime id → source line of the write (for loop-feedback ordering). */
-    final Map<String, Integer> writeLines = new java.util.HashMap<>();
-    /** Symbols assigned unconditionally within this scope (definite-assignment tracking). */
-    final java.util.Set<String> updated100Percent = new java.util.HashSet<>();
-    final List<UnwrittenRead> unwrittenReads = new ArrayList<>();
-    boolean hasReturn = false;
-  }
-
-  private static final class UnwrittenRead {
-    final String symbol;
-    final String id;
-    final int line;
-
-    UnwrittenRead(String symbol, String id, int line) {
-      this.symbol = symbol;
-      this.id = id;
-      this.line = line;
-    }
-  }
-
-  private Scope currentScope() {
-    return scopeStack.peek();
-  }
+  /**
+   * 【已删除】last-write 数据流作用域。
+   *
+   * <p>原 {@code Scope} 维护 {@code symbol → 可能的最后写节点集}，读某符号时把集合里每个写
+   * 连一条 {@code FLOWS → 本次读}，并配四条规则：分支拷贝 / 并集合并（may-analysis）/
+   * 确定性赋值丢弃 / 循环反馈；另有 {@code MAX_UNION_WRITES=64} 上限。
+   *
+   * <p>该机制已整体移除（用户要求），因此**由"读某变量"产生的那类 FLOWS 边不再存在**。
+   * 其余 FLOWS 不受影响——它们不依赖 last-write 追踪，是结构性的直接数据流：
+   *
+   * <ul>
+   *   <li>实参值 → {@code CALLED_PARAM} 槽；{@code CALLED_PARAM} 槽 → 被调形参 {@code PARAM}
+   *   <li>赋值 RHS → LHS 写；声明 RHS → LHS 写
+   *   <li>被调方法 {@code RETURN} → {@code CALLED_RETURN}；{@code CALLED_RETURN} → 赋值 LHS
+   *   <li>return 值 → {@code RETURN} 槽；throw 值 → {@code THROW} 槽
+   * </ul>
+   *
+   * <p>{@code NEXT}（时序主轴）用的是一直独立的 {@code blockStack}/{@code pendingJoins}，
+   * 与本次删除无关。
+   */
 
   // ---------------------------------------------------------------------------
   // Execution-order chain state (event-level NEXT, cross-block/cross-function)
@@ -689,7 +682,6 @@ public final class GraphExtractor {
       appendChainEvent(file, e.id, e.label, rangeLine(node));
     }
 
-    List<Scope> branchScopes = new ArrayList<>();
     for (int i = 0; i < branches.size(); i++) {
       // 每条分支(then/else/else-if)首事件都从条件经 NEXT 进入；else 不再物化 kind=ELSE 节点。
       // 分支块首事件经 enterBlock 消费 startFrom；else-if(IF 节点)走其自身 walk，守卫值先入链。
@@ -699,9 +691,7 @@ public final class GraphExtractor {
           condRef != null
               ? new EventRef(condRef.id, condRef.label, branchEntryProps(node, i))
               : null);
-      pushBranchScope();
       walk(file, branches.get(i), node, children.indexOf(branches.get(i)));
-      branchScopes.add(scopeStack.pop());
       // 恢复分支前的栈深：本分支的起点或被 enterBlock 消费(pop)、或未消费仍留在栈顶——统一弹回，
       // 保证该起点不被泄漏到下一分支 / 外层（与原来"分支后置空"等价，但各嵌套层独立）。
       while (pendingBranchStartFrom.size() > depthBefore) pendingBranchStartFrom.pop();
@@ -736,7 +726,6 @@ public final class GraphExtractor {
       // 标记 branch="false"，保证 if 的"真+假"两条 NEXT 都带 branch(不变量成立)。
       blockStack.peek().pendingJoins.add(new Join(condRef.id, condRef.label, Map.of("branch", "false")));
     }
-    mergeBranchScopes(branchScopes, node);
   }
 
   // ---------------------------------------------------------------------------
@@ -934,7 +923,6 @@ public final class GraphExtractor {
     }
 
     // 2) 逐非 else 守卫建条件节点并链成 if-else-if（守卫读 → 条件；条件假路径 → 下一守卫/条件）。
-    List<Scope> branchScopes = new ArrayList<>();
     List<SyntaxTree.Node> condEntries = new ArrayList<>();
     List<String> condIds = new ArrayList<>();
     EventRef prevCond = null;
@@ -973,14 +961,12 @@ public final class GraphExtractor {
     for (int i = 0; i < condEntries.size(); i++) {
       SyntaxTree.Node body = whenBody(condEntries.get(i));
       if (body == null) continue;
-      pushBranchScope();
       int depth = pendingBranchStartFrom.size();
       // 守卫匹配(真) → 本分支体，分支入口边带 branch="true"。
       pendingBranchStartFrom.push(
           new EventRef(condIds.get(i), GraphModel.LABEL_CONDITION, Map.of("branch", "true")));
       walk(file, body, condEntries.get(i), condEntries.get(i).children.indexOf(body));
       while (pendingBranchStartFrom.size() > depth) pendingBranchStartFrom.pop();
-      branchScopes.add(scopeStack.pop());
     }
 
     // 4) else 体从最后一个条件的假路径进入；无 else 时该条件作为 fall-through 终端汇入 when 之后。
@@ -990,19 +976,16 @@ public final class GraphExtractor {
     }
     SyntaxTree.Node elseBody = elseEntry == null ? null : whenBody(elseEntry);
     if (elseBody != null && prevCond != null) {
-      pushBranchScope();
       int depth = pendingBranchStartFrom.size();
       // 全部守卫都不匹配(假) → else 体，分支入口边带 branch="false"。
       pendingBranchStartFrom.push(
           new EventRef(prevCond.id, prevCond.label, Map.of("branch", "false")));
       walk(file, elseBody, elseEntry, elseEntry.children.indexOf(elseBody));
       while (pendingBranchStartFrom.size() > depth) pendingBranchStartFrom.pop();
-      branchScopes.add(scopeStack.pop());
     } else if (prevCond != null && !blockStack.isEmpty()) {
       // when 无 else：全部守卫不匹配则落入 when 之后，fall-through 汇入边即假路径，标 branch="false"。
       blockStack.peek().pendingJoins.add(new Join(prevCond.id, prevCond.label, Map.of("branch", "false")));
     }
-    mergeBranchScopes(branchScopes, node);
   }
 
   /** 该 WHEN_ENTRY 是否为 `else ->` 兜底分支（以 else 关键字而非条件开头）。 */
@@ -1066,7 +1049,6 @@ public final class GraphExtractor {
     //    没有体可承载真路径，条件会变成一个真路径无出边的悬挂节点。语义上它只是"与下一个 case 合并"，
     //    故折叠进下一个非空 case —— 即"命中本标签等价于命中下一个非空 case"，这正是合并标签的含义。
     //    condCases 因此只收非空 case，step 3/5 的数组都按 condCases 的序，彼此对齐。
-    List<Scope> branchScopes = new ArrayList<>();
     List<SyntaxTree.Node> condCases = new ArrayList<>();
     List<String> condIds = new ArrayList<>();
     SyntaxTree.Node defaultCase = null;
@@ -1115,7 +1097,6 @@ public final class GraphExtractor {
     for (int i = 0; i < n; i++) {
       SyntaxTree.Node c = condCases.get(i);
       List<SyntaxTree.Node> bodyNodes = caseBodyNodes(c);
-      pushBranchScope();
       int depth = pendingBranchStartFrom.size();
       pendingBranchStartFrom.push(new EventRef(condIds.get(i), GraphModel.LABEL_CONDITION,
           Map.of("branch", "true")));
@@ -1133,7 +1114,6 @@ public final class GraphExtractor {
           before, blockStack.peek().pendingJoins.size()));
       caseTails.add(tail);
       while (pendingBranchStartFrom.size() > depth) pendingBranchStartFrom.pop();
-      branchScopes.add(scopeStack.pop());
       fallsThrough[i] = bodyFallsThrough(bodyNodes);
     }
 
@@ -1144,7 +1124,6 @@ public final class GraphExtractor {
     String defaultHead = null;
     String defaultHeadLabel = null;
     if (!defaultBody.isEmpty() && prevCond != null) {
-      pushBranchScope();
       int depth = pendingBranchStartFrom.size();
       pendingBranchStartFrom.push(new EventRef(prevCond.id, prevCond.label, Map.of("branch", "false")));
       capturedBodyHead = null;
@@ -1155,7 +1134,6 @@ public final class GraphExtractor {
       defaultHead = capturedBodyHead;
       defaultHeadLabel = capturedBodyHeadLabel;
       while (pendingBranchStartFrom.size() > depth) pendingBranchStartFrom.pop();
-      branchScopes.add(scopeStack.pop());
       // default 无 break 而坠出 switch（default 是最后一个标签）→ 体尾自然汇入 switch 之后（无需处理）。
     } else if (prevCond != null && !blockStack.isEmpty()) {
       // 无 default：全部不匹配则落入 switch 之后，fall-through 汇入边即假路径，标 branch="false"。
@@ -1188,7 +1166,6 @@ public final class GraphExtractor {
         swBlock.pendingJoins.removeAll(tail); // 该分支尾已坠入下一 case，不再汇入 switch 之后
       }
     }
-    mergeBranchScopes(branchScopes, node);
   }
 
   /** 用给定语句包一层合成 BLOCK（javac 的 case 体是平铺语句，需成块才能被分支汇合机制处理）。 */
@@ -1313,92 +1290,6 @@ public final class GraphExtractor {
 
 
 
-  private void pushBranchScope() {
-    Scope parent = currentScope();
-    Scope copy = new Scope();
-    if (parent != null) {
-      for (Map.Entry<String, java.util.Set<String>> e : parent.lastWrites.entrySet()) {
-        copy.lastWrites.put(e.getKey(), new java.util.HashSet<>(e.getValue()));
-      }
-    }
-    scopeStack.push(copy);
-  }
-
-  private void mergeBranchScopes(List<Scope> branches, SyntaxTree.Node node) {
-    Scope parent = currentScope();
-    if (parent == null) return;
-
-    // Definite assignment: when every branch unconditionally re-writes a variable (no branch
-    // returns) and the split is closed (if/else), the pre-branch last-write is dead — drop it so
-    // reads after the branch don't see it. Loops are never closed (may not execute).
-    boolean closed = node.kind.equals("IF") && branches.size() >= 2;
-    if (closed) {
-      for (String v : new ArrayList<>(parent.lastWrites.keySet())) {
-        boolean everyBranch = true;
-        for (Scope branch : branches) {
-          if (branch.hasReturn || !branch.updated100Percent.contains(v)) {
-            everyBranch = false;
-            break;
-          }
-        }
-        if (everyBranch) parent.lastWrites.remove(v);
-      }
-    }
-
-    // Union merge (return-terminated branches never reach code after the split).
-    for (Scope branch : branches) {
-      if (branch.hasReturn) continue;
-      for (Map.Entry<String, java.util.Set<String>> e : branch.lastWrites.entrySet()) {
-        java.util.Set<String> target =
-            parent.lastWrites
-                .computeIfAbsent(e.getKey(), k -> new java.util.HashSet<>());
-        target.addAll(e.getValue());
-        capUnionSet(target);
-        for (String id : e.getValue()) {
-          Integer line = branch.writeLines.get(id);
-          if (line != null) parent.writeLines.put(id, line);
-        }
-      }
-      // Unwritten reads propagate up so a loop's feedback can reach reads nested in branches.
-      parent.unwrittenReads.addAll(branch.unwrittenReads);
-    }
-
-    // Loop feedback: reads with no preceding write in the loop see only the loop's writes that
-    // happen LATER (next-iteration flow).
-    if (isLoopKind(node.kind)) {
-      for (Scope branch : branches) {
-        for (UnwrittenRead rw : branch.unwrittenReads) {
-          java.util.Set<String> writes = branch.lastWrites.get(rw.symbol);
-          if (writes == null) continue;
-          for (String w : writes) {
-            Integer wLine = branch.writeLines.get(w);
-            if (wLine == null || wLine <= rw.line) continue;
-            if (!w.equals(rw.id)) {
-              writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, w, GraphModel.LABEL_VALUE, rw.id);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Bounds the size of a may-analysis last-write set. Without a cap, deeply nested branches make
-   * the union grow without bound and blow up both the fork's memory and the Neo4j edge count.
-   */
-  private static void capUnionSet(java.util.Set<String> set) {
-    if (set.size() <= MAX_UNION_WRITES) return;
-    java.util.Set<String> capped = new java.util.LinkedHashSet<>();
-    int skip = set.size() - MAX_UNION_WRITES;
-    for (String id : set) {
-      if (skip-- > 0) continue;
-      capped.add(id);
-    }
-    set.clear();
-    set.addAll(capped);
-  }
-
-  private static final int MAX_UNION_WRITES = 64;
 
   private void enter(String file, SyntaxTree.Node node, SyntaxTree.Node parent, int index) {
     // Method scope: a structural method node (javac METHOD / Kotlin FUN) anchors a root condition;
@@ -1530,7 +1421,6 @@ public final class GraphExtractor {
         isolatedBodies.remove(imb);
       }
       // 方法顶层不压 conds（见 pushMethodScope），故此处不弹。
-      if (!scopeStack.isEmpty()) scopeStack.pop();
       if (!methodSymbols.isEmpty()) methodSymbols.pop();
       if (!isolatedStack.isEmpty()) isolatedStack.pop();
     }
@@ -1586,7 +1476,6 @@ public final class GraphExtractor {
   // ---------------------------------------------------------------------------
 
   private void pushMethodScope(String file, SyntaxTree.Node node, SyntaxTree.OccurrenceData def) {
-    scopeStack.push(new Scope());
     String symbol = def != null ? def.symbol : "";
     boolean hasSymbol = def != null && !symbol.isEmpty() && !ScipSymbols.isLocal(symbol);
     // 匿名对象成员/lambda/局部函数：独立方法单元，方法体不进外层函数 NEXT 链。
@@ -1762,38 +1651,8 @@ public final class GraphExtractor {
       writer.addNode(GraphModel.LABEL_VALUE, id, props);
       if (isWrite) pendingLocalWrites.add(new LocalWrite(writeFlushLines.getOrDefault(id, rangeLine(occ)), id, GraphModel.LABEL_VALUE));
       else appendChainEvent(file, id, GraphModel.LABEL_VALUE, rangeLine(occ));
-
-      if (isWrite) {
-        Scope sc = currentScope();
-        if (sc != null) {
-          sc.lastWrites.put(occ.symbol, new java.util.HashSet<>(java.util.List.of(id)));
-          sc.writeLines.put(id, rangeLine(occ));
-          sc.updated100Percent.add(occ.symbol);
-        }
-      } else {
-        Scope sc = currentScope();
-        if (sc != null) {
-          java.util.Set<String> sources = sc.lastWrites.get(occ.symbol);
-          if (sources != null && !sources.isEmpty()) {
-            boolean anyLocal = false;
-            for (String src : sources) {
-              // A write is "local" to this scope subtree if it was written here (direct or via a
-              // nested merge); writes copied from an outer scope on branch entry are not.
-              if (sc.writeLines.containsKey(src)) anyLocal = true;
-              if (!src.equals(id)) {
-                writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, src, GraphModel.LABEL_VALUE, id);
-              }
-            }
-            if (!anyLocal) {
-              // Only outer-scope sources: still a loop-feedback candidate (loop-carried
-              // dependency), mirroring the old viewer's writtenAllFromOuterScope.
-              sc.unwrittenReads.add(new UnwrittenRead(occ.symbol, id, rangeLine(occ)));
-            }
-          } else {
-            sc.unwrittenReads.add(new UnwrittenRead(occ.symbol, id, rangeLine(occ)));
-          }
-        }
-      }
+      // 读某变量时的 last-write FLOWS 已删除（见 Scope 的说明）：这里不再维护"最后写"集合，
+      // 也不再从写连边到读。写/读节点本身照常建、照常入 NEXT 链。
     }
   }
 
@@ -1829,7 +1688,6 @@ public final class GraphExtractor {
       String kind = valueKindFor(memberOcc.syntaxKind);
       if (kind == null) return;
       writeId = runtimeId(project, file, memberOcc.range, kind);
-      markBaseWritten(file, lhs);
     } else {
       String id = firstValueRuntimeId(file, lhs);
       if (id == null) return;
@@ -1846,24 +1704,6 @@ public final class GraphExtractor {
     }
   }
 
-  /**
-   * reversedRef: writing {@code obj.field} mutates {@code obj}, so the base's variable is recorded
-   * as written — subsequent reads of {@code obj} (or its other fields) see this access as their
-   * last write.
-   */
-  private void markBaseWritten(String file, SyntaxTree.Node memberSelect) {
-    SyntaxTree.Node base = rootBase(memberSelect);
-    if (base == null) return;
-    SyntaxTree.OccurrenceData occ = firstValueReference(base);
-    if (occ == null) return;
-    String kind = valueKindFor(occ.syntaxKind);
-    if (kind == null) return;
-    Scope sc = currentScope();
-    if (sc == null) return;
-    String id = runtimeId(project, file, occ.range, kind);
-    sc.lastWrites.put(occ.symbol, new java.util.HashSet<>(java.util.List.of(id)));
-    sc.writeLines.put(id, rangeLine(occ));
-  }
 
   /** Nesting direction: the base object REF the field/member value it accesses. */
   private void handleMemberSelect(String file, SyntaxTree.Node node) {
@@ -1977,9 +1817,8 @@ public final class GraphExtractor {
   // ---------------------------------------------------------------------------
 
   private void handleReturn(String file, SyntaxTree.Node node) {
-    // A return terminates the current branch regardless of whether it carries a value.
-    Scope cur = currentScope();
-    if (cur != null) cur.hasReturn = true;
+    // hasReturn 只服务于已删除的 last-write 分支合并；NEXT 侧用 abruptSlotIds 判断
+    // "分支是否以 return/throw 结尾"（见循环回边处），故这里不再标记。
     // Always create a return slot (even for `return;`), so the order chain has an explicit exit
     // event and the cross-function exit is precise.
     String returnId = runtimeId(project, file, node.range, GraphModel.VALUE_KIND_RETURN);
@@ -2021,12 +1860,10 @@ public final class GraphExtractor {
    * 延迟到抛出表达式读取之后入链（`…→ new E() 读 → THROW`），与 RETURN 的 `…→x 读→RETURN` 一致。
    * 槽的 symbol 记为抛出表达式的符号，便于回溯"抛的是什么"。
    *
-   * <p>与 return 的差别：throw 不写 returnsByMethod（它不是"返回"），但仍标记 hasReturn，
-   * 因为对数据流合并而言它同样是"该分支未正常落到后续代码"。
+   * <p>与 return 的差别：throw 不写 returnsByMethod（它不是"返回"）。两者都登记进
+   * {@code abruptSlotIds}，循环回边据此跳过"以 return/throw 结尾的循环体分支"。
    */
   private void handleThrow(String file, SyntaxTree.Node node) {
-    Scope cur = currentScope();
-    if (cur != null) cur.hasReturn = true;
     String throwId = runtimeId(project, file, node.range, GraphModel.VALUE_KIND_THROW);
     abruptSlotIds.add(throwId);
     SyntaxTree.OccurrenceData valueOcc = null;
