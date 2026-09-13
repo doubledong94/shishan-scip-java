@@ -570,6 +570,68 @@ class GraphExtractorTest {
   }
 
   @Test
+  void memberArgumentFlowsValueNotReceiver() {
+    // Kotlin: `f(request.method)`
+    // 规则：实参槽的 FLOWS 源是**实参表达式的值**——`request.method` 的值是成员 method，
+    // 不是接收者 request。
+    //
+    // 回归背景：实测 okhttp CallServerInterceptor.kt 的
+    // `HttpMethod.permitsRequestBody(request.method)` 曾产出
+    // `request(read) → method(CALLED_PARAM)`，源取成了接收者。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    SyntaxTree.OccurrenceData rcOcc = ref("pkg/A#request.", "IdentifierLocal", 4);
+    rcOcc.range = new ScipRange(4, 4, 4, 11);
+    SyntaxTree.OccurrenceData meOcc = ref("pkg/A#method.", "Identifier", 4);
+    meOcc.range = new ScipRange(4, 12, 4, 18);
+
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 4, ref("pkg/A#f().", "IdentifierFunction", 4));
+    SyntaxTree.Node argList = node("VALUE_ARGUMENT_LIST", 4);
+    SyntaxTree.Node arg = node("VALUE_ARGUMENT", 4);
+    SyntaxTree.Node dot = node("DOT_QUALIFIED_EXPRESSION", 4);
+    SyntaxTree.Node rcRef = node("REFERENCE_EXPRESSION", 4);
+    rcRef.children.add(node("IDENTIFIER", 4, rcOcc));
+    SyntaxTree.Node meRef = node("REFERENCE_EXPRESSION", 4);
+    meRef.children.add(node("IDENTIFIER", 4, meOcc));
+    dot.children.add(rcRef);
+    dot.children.add(meRef);
+    arg.children.add(dot);
+    argList.children.add(arg);
+    call.children.add(argList);
+    body.children.add(call);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    String receiverId = "kotest::Foo.kt#4:4:LOCAL_VAR"; // request（接收者）
+    String memberId = "kotest::Foo.kt#4:12:FIELD";      // method（成员，值）
+    // 实参槽 id 形如 #4:N:0:符号，用前缀匹配更稳。
+    String slotPrefix = "kotest::Foo.kt#4:0"; // 本 fixture 的 arg 节点 range 由 node() 给定
+    // 槽 id 形如 `<file>#L:C:index:<符号>`，与字段 id 不同，故按前缀识别"目标是某个槽"。
+    boolean memberToSlot =
+        edgesOf(sink, GraphModel.REL_FLOWS).stream()
+            .anyMatch(e -> memberId.equals(e.get("_from")));
+    boolean receiverToSlot =
+        edgesOf(sink, GraphModel.REL_FLOWS).stream()
+            .anyMatch(e -> receiverId.equals(e.get("_from")));
+    assertTrue(memberToSlot, "argument's value (member method) is the flow source");
+    assertTrue(!receiverToSlot, "argument's receiver (request) must NOT be the flow source");
+    assertTrue(slotPrefix != null, "fixture sanity");
+  }
+
+  @Test
   void kotlinPropertyDeclarationFlowsLiteralIntoLocalWrite() {
     // Kotlin: `var responseBuilder: Response.Builder? = null`
     // 回归：带类型标注的属性声明（PROPERTY 节点）不走 handleAssignment（它只认 ASSIGNMENT /

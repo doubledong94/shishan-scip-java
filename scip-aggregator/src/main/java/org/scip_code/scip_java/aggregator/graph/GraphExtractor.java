@@ -1934,7 +1934,9 @@ public final class GraphExtractor {
     String k = NodeKind.canonical(node.kind);
     boolean isPostfix = "POSTFIX_EXPRESSION".equals(k);
     boolean isParen = "PARENTHESIZED".equals(k) || "PARENTHESIZED_EXPRESSION".equals(k);
-    if (!isPostfix && !isParen) return node;
+    // 实参包装：`f(x)` 里 x 的值就是 VALUE_ARGUMENT 内部那个表达式的值。
+    boolean isArgWrapper = "VALUE_ARGUMENT".equals(k);
+    if (!isPostfix && !isParen && !isArgWrapper) return node;
     // POSTFIX 只在运算符是"非空断言"这类不影响值的才算透明；`x++` 会改变语义，不能穿透。
     if (isPostfix) {
       boolean transparent = false;
@@ -2006,7 +2008,8 @@ public final class GraphExtractor {
     props.put("access", "write");
     writer.addNode(GraphModel.LABEL_VALUE, returnId, props);
     if (valueOcc != null) {
-      String valueId = firstValueRuntimeId(file, operands.get(operands.size() - 1));
+      // 源取"表达式的值"：`return a.b` 的值是成员 b，不是接收者 a（见 resultValueRuntimeId）。
+      String valueId = resultValueRuntimeId(file, operands.get(operands.size() - 1));
       if (valueId != null && !valueId.equals(returnId)) {
         writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, valueId, GraphModel.LABEL_VALUE, returnId);
       }
@@ -2049,7 +2052,8 @@ public final class GraphExtractor {
     props.put("access", "write");
     writer.addNode(GraphModel.LABEL_VALUE, throwId, props);
     if (valueOcc != null) {
-      String valueId = firstValueRuntimeId(file, operands.get(operands.size() - 1));
+      // 源取"表达式的值"：`throw a.b` 的值是成员 b，不是接收者 a（见 resultValueRuntimeId）。
+      String valueId = resultValueRuntimeId(file, operands.get(operands.size() - 1));
       if (valueId != null && !valueId.equals(throwId)) {
         writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, valueId, GraphModel.LABEL_VALUE, throwId);
       }
@@ -2138,7 +2142,8 @@ public final class GraphExtractor {
       callChain.add(new EventRef(valueId, GraphModel.LABEL_VALUE));
       writer.addEdge(GraphModel.REL_ARG_OF, GraphModel.LABEL_VALUE, valueId, GraphModel.LABEL_CALLED_METHOD, id);
       // The argument expression's value flows into this call slot.
-      String argSourceId = firstValueRuntimeId(file, arg);
+      // 源取"表达式的值"：`f(c.d)` 的值是成员 d，不是接收者 c（见 resultValueRuntimeId）。
+      String argSourceId = resultValueRuntimeId(file, arg);
       if (argSourceId != null && !argSourceId.equals(valueId)) {
         writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, argSourceId, GraphModel.LABEL_VALUE, valueId);
       }
@@ -2194,7 +2199,10 @@ public final class GraphExtractor {
     if (parent != null && isAssignment(parent)) {
       List<SyntaxTree.Node> operands = assignmentOperands(parent);
       if (operands.size() >= 2) {
-        String lhsId = firstValueRuntimeId(file, operands.get(0));
+        // 目标取 LHS 的**被写位置**：`a.b = f()` 里是成员 b，不是接收者 a。
+        // 接收者 a 也被写（见 handleAssignment 的 memberBaseWriteRefs），但那由 handleAssignment
+        // 统一处理；这里只负责"调用的返回值落到赋值目标"这一条。
+        String lhsId = resultValueRuntimeId(file, operands.get(0));
         if (lhsId != null) {
           writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, callReturnId, GraphModel.LABEL_VALUE, lhsId);
         }
