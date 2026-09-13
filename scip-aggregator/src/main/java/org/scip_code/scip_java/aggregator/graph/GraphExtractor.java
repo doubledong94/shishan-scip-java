@@ -130,6 +130,13 @@ public final class GraphExtractor {
   // Runtime ids that are assignment targets (writes).
   private final java.util.Set<String> writeRuntimeIds = new java.util.HashSet<>();
   /**
+   * 已由 {@link #createDeclaration} 建过节点的 id（声明式赋值/形参等）。用于让
+   * {@link #emitReferenceValues} 在遇到同一 id 的**定义** occurrence 时不重复建节点——
+   * 局部变量的 def 走 declId 形态（`::local N`），与运行时引用的 runtimeId 形态
+   * （`#L:C:LOCAL_VAR`）不同，需要显式去重才不会建出两个同名写节点。
+   */
+  private final java.util.Set<String> declarationIds = new java.util.HashSet<>();
+  /**
    * abrupt 出口槽（return/throw）的运行时 id。这些节点是链的<b>末端</b>：控制流在此离开，
    * 故任何 NEXT 都不得<b>从</b>它们出发（`return/throw → 后续代码` 恒为假边）。
    * 用全局集合而非块级标记，因槽可能经多条路径被后续事件续接——块尾汇合、延迟局部写冲排、
@@ -300,6 +307,12 @@ public final class GraphExtractor {
     LocalWrite(int line, String id, String label) { this.line = line; this.id = id; this.label = label; }
   }
   private final java.util.List<LocalWrite> pendingLocalWrites = new java.util.ArrayList<>();
+  /**
+   * 后置自增/自减（`x++`）隐式临时变量的写节点，延迟到其所在节点 exit 时入链。
+   * 该节点上的 occurrence 在 enter 阶段（emitReferenceValues）就被处理，而它的读源在子节点上；
+   * 直接入链会把顺序写成「写 → 读」。详见 {@link #exit} 与 emitReferenceValues。
+   */
+  private final java.util.List<LocalWrite> pendingPostfixWrites = new java.util.ArrayList<>();
 
   /** 在并入一个位于 {@code line} 的新事件前，先把行号更小的延迟"写"入链（同语句更后的读不受影响）。 */
   private void flushLocalWrites(String file, int line) {
@@ -1407,6 +1420,14 @@ public final class GraphExtractor {
   }
 
   private void exit(String file, SyntaxTree.Node node) {
+    // 后置自增 `x++` 的隐式临时变量写：其**读源**在子节点上（REFERENCE_EXPRESSION → 变量读），
+    // 而本节点的 occurrence 在 enter 阶段就进了 emitReferenceValues（早于子节点 walk）。
+    // 若那时入链，时序会反成「写 → 变量读」。故暂存到子节点走完、在此入链，得到正确的
+    // 「变量读（取旧值）→ 临时变量写」。见 emitReferenceValues 的 postfix 分支。
+    if (!pendingPostfixWrites.isEmpty()) {
+      for (LocalWrite w : pendingPostfixWrites) appendChainEvent(file, w.id, w.label, w.line);
+      pendingPostfixWrites.clear();
+    }
     if (isConditionKind(node.kind) && !conds.isEmpty()) conds.pop();
     if (isMethodKind(node.kind)) {
       // 方法体块（隐式体块，或已接管的真体 BLOCK）在 exitBlock 中随 BLOCK 弹出；
@@ -1614,6 +1635,9 @@ public final class GraphExtractor {
         // javac 的 def 在声明节点(如 VARIABLE)上、自身已含 initializer，用 node 末行即可。
         pendingLocalWrites.add(
             new LocalWrite(declarationEndLine(node, parent), localId, GraphModel.LABEL_VALUE));
+        // 登记已建节点，供 emitReferenceValues 对同一 id 的 def occurrence 去重（本分支提前
+        // return，走不到方法末尾那处 add）。
+        declarationIds.add(localId);
         return;
       }
     } else {
@@ -1623,6 +1647,7 @@ public final class GraphExtractor {
     }
     String id = declId(project, file, symbol);
     writer.addNode(label, id, props);
+    declarationIds.add(id); // 供 emitReferenceValues 遇到同一 id 的 def occurrence 时去重
     if (!ScipSymbols.isLocal(symbol)) {
       createdSymbolLabel.putIfAbsent(symbol, label);
     }
@@ -1633,26 +1658,55 @@ public final class GraphExtractor {
   // ---------------------------------------------------------------------------
 
   private void emitReferenceValues(String file, SyntaxTree.Node node) {
+    java.util.Set<String> seenHere = new java.util.HashSet<>();
     for (SyntaxTree.OccurrenceData occ : node.occurrences) {
-      if (occ.role != 0) continue;
+      boolean isDef = occ.role != 0;
+      // 定义 occurrence 默认由 createDeclaration 处理（声明式赋值、形参等），此处跳过——
+      // 否则同一位置会建出两个同名节点。**唯一例外**是 Kotlin 后置自增/自减 `x++`：
+      // kotlinc 把它建模成一个隐式临时变量（display name `<unary>`），在 POSTFIX_EXPRESSION
+      // 的**同一 range** 上挂 1 个 def + 2 个 ref。此时 def 是该临时变量的"写"、ref 是"读"，
+      // 两者必须都建出来才算完整（读承载"自增前的旧值"，写承载"该临时变量被赋值"）。
+      boolean postfix = isDef && "POSTFIX_EXPRESSION".equals(node.kind);
+      if (isDef && !postfix) continue;
       String kind = valueKindFor(occ.syntaxKind);
       if (kind == null) continue;
-      String id = runtimeId(project, file, occ.range, kind);
-      boolean isWrite = writeRuntimeIds.contains(id);
-      Map<String, Object> props = new LinkedHashMap<>();
-      props.put("name", valueName(file, occ.symbol));
-      props.put("symbol", occ.symbol);
-      props.put("file", file);
-      props.put("line", rangeLine(occ));
-      props.put("col", rangeCol(occ));
-      props.put("colEnd", rangeColEnd(occ));
-      props.put("kind", kind);
-      props.put("access", isWrite ? "write" : "read");
-      writer.addNode(GraphModel.LABEL_VALUE, id, props);
-      if (isWrite) pendingLocalWrites.add(new LocalWrite(writeFlushLines.getOrDefault(id, rangeLine(occ)), id, GraphModel.LABEL_VALUE));
-      else appendChainEvent(file, id, GraphModel.LABEL_VALUE, rangeLine(occ));
-      // 读某变量时的 last-write FLOWS 已删除（见 Scope 的说明）：这里不再维护"最后写"集合，
-      // 也不再从写连边到读。写/读节点本身照常建、照常入 NEXT 链。
+      // 局部变量的 def 走 declId 形态（与 createDeclaration 一致），ref 走 runtimeId 形态。
+      String id =
+          postfix && ScipSymbols.isLocal(occ.symbol)
+              ? declId(project, file, occ.symbol)
+              : runtimeId(project, file, occ.range, kind);
+      // 同一节点上可能有多个同 id 的 occurrence（`x++` 的 2 个 ref 同 range），按 id 去重。
+      if (!seenHere.add(id)) continue;
+      // 该写节点可能已由 createDeclaration 建过（如既是声明又是自增），不重复建。
+      boolean nodeExists = postfix && declarationIds.contains(id);
+      boolean isWrite = postfix || writeRuntimeIds.contains(id);
+      if (!nodeExists) {
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("name", valueName(file, occ.symbol));
+        props.put("symbol", occ.symbol);
+        props.put("file", file);
+        props.put("line", rangeLine(occ));
+        props.put("col", rangeCol(occ));
+        props.put("colEnd", rangeColEnd(occ));
+        props.put("kind", kind);
+        props.put("access", isWrite ? "write" : "read");
+        writer.addNode(GraphModel.LABEL_VALUE, id, props);
+      }
+      if (isWrite) {
+        if (!nodeExists) {
+          if (postfix) {
+            // 后置自增的隐式临时变量：写要等**本节点的读源（子节点）**走完再入链，
+            // 否则顺序会反成「写 → 读」。故暂存，由 exit() 统一入链。
+            pendingPostfixWrites.add(
+                new LocalWrite(rangeLine(occ), id, GraphModel.LABEL_VALUE));
+          } else {
+            pendingLocalWrites.add(
+                new LocalWrite(writeFlushLines.getOrDefault(id, rangeLine(occ)), id, GraphModel.LABEL_VALUE));
+          }
+        }
+      } else {
+        appendChainEvent(file, id, GraphModel.LABEL_VALUE, rangeLine(occ));
+      }
     }
   }
 
@@ -1680,14 +1734,21 @@ public final class GraphExtractor {
 
     String writeId;
     if (isMemberSelectKind(lhs.kind)) {
-      // `obj.field = x`: the write target is the MEMBER field (not the base object). The base is
-      // recorded as written too (reversedRef: the object is mutated), mirroring the old viewer's
-      // visitSentence handling.
+      // `obj.field = x`：等号左边的**每个**组成部分都是一次写——成员 `field` 被写，
+      // 接收者 `obj` 也被写（它被就地修改）。两者都记入 writeRuntimeIds，使
+      // emitReferenceValues 建出的节点 access=write。
       SyntaxTree.OccurrenceData memberOcc = memberValueReference(lhs);
       if (memberOcc == null) return;
       String kind = valueKindFor(memberOcc.syntaxKind);
       if (kind == null) return;
       writeId = runtimeId(project, file, memberOcc.range, kind);
+      // 接收者（链根对象）同为写：`a.b.c = v` 里 a、b、c 依次被写。
+      for (SyntaxTree.OccurrenceData baseOcc : memberBaseWriteRefs(lhs)) {
+        String baseKind = valueKindFor(baseOcc.syntaxKind);
+        if (baseKind == null) continue;
+        String baseId = runtimeId(project, file, baseOcc.range, baseKind);
+        if (!baseId.equals(writeId)) writeRuntimeIds.add(baseId);
+      }
     } else {
       String id = firstValueRuntimeId(file, lhs);
       if (id == null) return;
@@ -1728,6 +1789,34 @@ public final class GraphExtractor {
     }
   }
 
+  /**
+   * 成员赋值 {@code a.b = v}（或更长的 {@code a.b.c = v}）里，等号左边**接收者链**上的值引用，
+   * 即 {@code a}、{@code b}（不含最右的成员自身，它由 {@link #memberValueReference} 单独取）。
+   *
+   * <p>语义：等号左边出现的每个部分都被这次赋值写到了——{@code a} 被就地修改、{@code b} 被改，
+   * 故它们都应建 access=write 的运行时节点。
+   */
+  private static List<SyntaxTree.OccurrenceData> memberBaseWriteRefs(SyntaxTree.Node memberSelect) {
+    List<SyntaxTree.OccurrenceData> out = new ArrayList<>();
+    SyntaxTree.Node cur = memberSelect;
+    while (isMemberSelectKind(cur.kind)) {
+      SyntaxTree.Node base = firstOperand(cur);
+      if (base == null) break;
+      if (isMemberSelectKind(base.kind)) {
+        // 中间节点（如 `a.b` 里的 b）：它既是上一层的成员、又是下一层的接收者，也是写。
+        SyntaxTree.OccurrenceData occ = memberValueReference(base);
+        if (occ != null) out.add(occ);
+        cur = base;
+      } else {
+        // 链根（如 a）：最内层的接收者。
+        SyntaxTree.OccurrenceData occ = firstValueReference(base);
+        if (occ != null) out.add(occ);
+        break;
+      }
+    }
+    return out;
+  }
+
   /** The root object of a member-access chain ({@code a.b.c} → {@code a}). */
   private static SyntaxTree.Node rootBase(SyntaxTree.Node memberSelect) {
     SyntaxTree.Node cur = memberSelect;
@@ -1750,7 +1839,24 @@ public final class GraphExtractor {
     return null;
   }
 
+  /**
+   * 成员访问里"成员名"那个值引用（`a.b` 的 {@code b}）。两种前端形态不同：
+   *
+   * <ul>
+   *   <li><b>Kotlin</b>：occurrence 挂在成员名子节点（IDENTIFIER）上，取该子树里第一个值引用；
+   *   <li><b>javac</b>：occurrence 直接挂在 {@code MEMBER_SELECT} **自身**上（子节点只有个没有
+   *       occurrence 的 IDENTIFIER），故先看父节点自身，再看成员名子树。
+   * </ul>
+   *
+   * <p>只认前者会让 javac 的成员访问取不到成员（实测 `this.httpClient = …` 取到 null，
+   * 于是 write 节点根本不建，数据流只能连到接收者）。
+   */
   private static SyntaxTree.OccurrenceData memberValueReference(SyntaxTree.Node memberSelect) {
+    // javac 形态：occurrence 在 MEMBER_SELECT 自身。
+    for (SyntaxTree.OccurrenceData occ : memberSelect.occurrences) {
+      if (occ.role == 0 && valueKindFor(occ.syntaxKind) != null) return occ;
+    }
+    // Kotlin 形态：occurrence 在成员名子节点上。
     SyntaxTree.Node member = memberOperand(memberSelect);
     if (member == null) return null;
     return firstValueReference(member);
@@ -2644,10 +2750,35 @@ public final class GraphExtractor {
    * 故同行的兄弟也纳入——多余项不会建出错边，只会被 {@code firstValueRuntimeId} 取到同一个 id）。
    * 跳过类型标注与 {@code =} 之类的操作符节点。
    */
+  /**
+   * 该 parent 是否是承载「声明式赋值」的容器（{@code val/var x = rhs} / javac 的变量声明）。
+   * 只有这类节点上的 def 才存在「RHS → LHS 写」的数据流。
+   *
+   * <p>**必须显式判断**：局部变量的 def 不总挂在声明节点上——Kotlin 后置自增 `x++` 的
+   * POSTFIX_EXPRESSION 也带一个 role=1 的 def，而它的 parent 是 BINARY_EXPRESSION（比较表达式）。
+   * 若不判断，就会把 `if (x++ == 0)` 里的字面量 `0` 当成 RHS 连到 x 的写节点上（实测 okhttp
+   * EventListenerRelay.kt 出现 `"0" -[:FLOWS]-> <unary>写`）。
+   */
+  private static boolean isDeclarationContainer(String kind) {
+    if (kind == null) return false;
+    String k = NodeKind.canonical(kind);
+    return switch (k) {
+      case "PROPERTY", "VARIABLE", "LOCAL_VARIABLE", "FIELD_DECLARATION", "VARIABLE_DECLARATOR" ->
+          true;
+      default -> false;
+    };
+  }
+
   private static List<SyntaxTree.Node> declarationRhsOperands(
       SyntaxTree.Node lhs, SyntaxTree.Node parent) {
     List<SyntaxTree.Node> out = new ArrayList<>();
     if (parent == null) return out;
+    // 判定「谁是承载声明的那个节点」：Kotlin 的 def 挂在 LHS 的 IDENTIFIER 上，声明是 parent；
+    // javac 的 def 就在声明节点自身，此时 lhs 本身就是声明容器。两者取其一为声明容器即可，
+    // 否则会把 `x++` 所在比较表达式（BINARY_EXPRESSION）的兄弟误当成 RHS。
+    boolean kotlinForm = isDeclarationContainer(parent.kind);
+    boolean javacForm = isDeclarationContainer(lhs.kind);
+    if (!kotlinForm && !javacForm) return out;
     // javac 形态：def 在声明节点自身，initializer 是子节点。
     if (parent != lhs) {
       for (SyntaxTree.Node child : parent.children) {

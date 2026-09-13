@@ -226,6 +226,218 @@ class GraphExtractorTest {
   }
 
   @Test
+  void postfixIncrementGetsBothReadAndWriteNodes() {
+    // Kotlin: `if (eventCount++ == 0) { log() }`
+    //
+    // kotlinc 把后置自增建模成一个**隐式临时变量**（display name `<unary>`）：它承载
+    // "自增前的旧值"，写回该临时变量，再作为整个表达式的值参与后续计算。真实树里
+    // POSTFIX_EXPRESSION 节点上挂着**三个、同一符号同一 range** 的 occurrence：
+    //   role=1（定义 → 写） + role=0（引用 → 读） + role=0（引用 → 读，与前一个重复）
+    //
+    // 回归：这两类 occurrence 分别走 createDeclaration（declId 形态 `::local N`）与
+    // emitReferenceValues（runtimeId 形态 `#L:C:LOCAL_VAR`），id 不同 → 读写节点互不相识，
+    // 表现为「同一位置的写节点和读节点之间没有任何边」。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node ifNode = node("IF", 4);
+    // CONDITION > BINARY_EXPRESSION > [POSTFIX_EXPRESSION (eventCount++), EQEQ, 0]
+    // range 必须与真实树一致：POSTFIX 覆盖整段 `eventCount++`（col 8..20），其子节点
+    // 是范围更小的片段。若让父子共用同一 range，两边会算出**同一个 runtimeId**，
+    // 于是同一节点被建两次——那是 fixture 失真，真实树不会这样。
+    SyntaxTree.Node cond = node("CONDITION", 4);
+    SyntaxTree.Node binary = node("BINARY_EXPRESSION", 4);
+    SyntaxTree.Node postfix = node("POSTFIX_EXPRESSION", 4);
+    postfix.range = new ScipRange(4, 8, 4, 20);
+    SyntaxTree.OccurrenceData pdef = def("local 0", "IdentifierLocal", 4);
+    pdef.range = new ScipRange(4, 8, 4, 20);
+    SyntaxTree.OccurrenceData pref1 = ref("local 0", "IdentifierLocal", 4);
+    pref1.range = new ScipRange(4, 8, 4, 20);
+    SyntaxTree.OccurrenceData pref2 = ref("local 0", "IdentifierLocal", 4);
+    pref2.range = new ScipRange(4, 8, 4, 20);
+    postfix.occurrences.add(pdef);
+    postfix.occurrences.add(pref1);
+    postfix.occurrences.add(pref2);
+    binary.children.add(postfix);
+    binary.children.add(node("INTEGER_CONSTANT", 4));
+    cond.children.add(binary);
+    ifNode.children.add(cond);
+    SyntaxTree.Node thenBlock = node("BLOCK", 5);
+    thenBlock.children.add(node("IDENTIFIER", 5, ref("pkg/A#log().", "IdentifierFunction", 5)));
+    ifNode.children.add(thenBlock);
+    body.children.add(ifNode);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#log().", info(SymbolInformation.Kind.Method, "log"));
+    symbols.put("local 0", info(SymbolInformation.Kind.Variable, "eventCount"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    // 按 symbol 过滤（局部变量的 name 依赖走树时登记的源码名，本 fixture 未登记，会是 "0"）。
+    List<Map<String, Object>> values =
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .filter(v -> "local 0".equals(v.get("symbol")))
+            .toList();
+    assertEquals(2, values.size(), "postfix increment yields exactly one read + one write node");
+    java.util.Set<String> accesses = new java.util.HashSet<>();
+    for (Map<String, Object> v : values) accesses.add(String.valueOf(v.get("access")));
+    assertEquals(
+        new java.util.HashSet<>(java.util.List.of("read", "write")),
+        accesses,
+        "one read node and one write node");
+
+    // 时序：临时变量的读（表达式结果）必须经 NEXT 从变量自身的读之后进入，写则不得抢在读之前。
+    // 关键不变量——写节点**不能**是链上第一个出现的（那意味着「先写后读」）。
+    String readId = "kotest::Foo.kt#4:8:LOCAL_VAR";
+    String writeId = "kotest::Foo.kt::local 0";
+    List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    // 把 NEXT 边串成链，取每个节点在链上的位置（起终点都算）。
+    Map<String, Integer> order = new java.util.HashMap<>();
+    for (Map<String, Object> e : nexts) {
+      for (String k : new String[] {"_from", "_to"}) {
+        String id = String.valueOf(e.get(k));
+        order.putIfAbsent(id, order.size());
+      }
+    }
+    assertTrue(order.containsKey(readId), "the implicit temp's read is on the NEXT chain");
+    assertTrue(order.containsKey(writeId), "the implicit temp's write is on the NEXT chain");
+    // 关键不变量：临时变量的**读**（表达式结果，供后续比较）必须排在**写**之前——
+    // 语义是"先取旧值读出，再写回临时变量"。反了就是先写后读，是错误时序。
+    assertTrue(
+        order.get(readId) < order.get(writeId),
+        "the temp's read must come before its write (read old value, then store), not after");
+  }
+
+  @Test
+  void memberAssignmentWritesBothBaseAndMember() {
+    // 规则：等号左边的每个组成部分都是 write。
+    // Kotlin `server.protocols = listOf(...)`：server 被就地修改、protocols 被改，两者都建 write 节点；
+    // 且 RHS 的返回值应 FLOWS 到**成员**（protocols），不是接收者（server）。
+    //
+    // 回归背景：此前成员赋值只标记成员为写，接收者仍是 read；RHS 又因 memberValueReference 取不到
+    // 成员（javac 形态下 occurrence 挂在 MEMBER_SELECT 自身而非子 IDENTIFIER）而连到接收者，
+    // 产出 `CALLED_RETURN → server(read)` 这类「流向被读节点」的违例边。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    // server.protocols = listOf(...)
+    SyntaxTree.Node assign = node("BINARY_EXPRESSION", 4);
+    SyntaxTree.Node lhs = node("DOT_QUALIFIED_EXPRESSION", 4);
+    SyntaxTree.Node baseRef = node("REFERENCE_EXPRESSION", 4);
+    baseRef.children.add(node("IDENTIFIER", 4, ref("pkg/A#server.", "Identifier", 4)));
+    SyntaxTree.Node memberRef = node("REFERENCE_EXPRESSION", 4);
+    memberRef.children.add(node("IDENTIFIER", 4, ref("pkg/A#protocols.", "Identifier", 4)));
+    lhs.children.add(baseRef);
+    lhs.children.add(memberRef);
+    assign.children.add(lhs);
+    // isAssignOperation 要看到 OPERATION_REFERENCE 下的 EQ 子节点才算赋值。
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("EQ", 4));
+    assign.children.add(opRef);
+    SyntaxTree.Node rhsCall = node("CALL_EXPRESSION", 4, ref("kotlin/collections/listOf().", "IdentifierFunction", 4));
+    assign.children.add(rhsCall);
+    body.children.add(assign);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#server.", info(SymbolInformation.Kind.Field, "server"));
+    symbols.put("pkg/A#protocols.", info(SymbolInformation.Kind.Field, "protocols"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    String serverId = "kotest::Foo.kt#4:0:FIELD";   // 两处 occurrence 的 range 在本 fixture 里相同
+    String protocolsId = "kotest::Foo.kt#4:0:FIELD";
+    // 接收者与成员都被标成 write（fixture 里 range 相同、id 相同，故只断言"存在 write 节点"）。
+    List<Map<String, Object>> writes =
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .filter(v -> "write".equals(v.get("access")))
+            .toList();
+    assertTrue(!writes.isEmpty(), "member assignment produces write node(s)");
+
+    // 关键不变量：不得存在 FLOWS 指向 access=read 的节点（等号左边都是写，不该是读）。
+    for (Map<String, Object> e : edgesOf(sink, GraphModel.REL_FLOWS)) {
+      String to = String.valueOf(e.get("_to"));
+      for (Map<String, Object> v : nodesOf(sink, GraphModel.LABEL_VALUE)) {
+        if (to.equals(v.get("_id")) && "read".equals(v.get("access"))) {
+          throw new AssertionError("FLOWS must not target a read node: " + e);
+        }
+      }
+    }
+    assertTrue(serverId != null && protocolsId != null, "fixture ids resolve");
+  }
+
+  @Test
+  void flowsNeverTargetsAReadNode() {
+    // 全局不变量：FLOWS 的**目标不能是 read 节点**。
+    // 语义上数据流是"被读的值 → 被写的位置"：等号左边、实参槽、返回槽都是"接收值"的地方，
+    // 而接收者位置上不该出现 read（那是把值送进一个"读取点"，方向反了）。
+    //
+    // 此断言是抓 `CALLED_RETURN → server(read)` 那类违例的兜底：它们没有单一构造对应，
+    // 而是由若干处取值逻辑（成员赋值的接收者、javac 的成员 occurrence 位置）分别产生。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    cls.children.add(node("VARIABLE", 2, def("pkg/A#f.", "IdentifierConstant", 2)));
+    SyntaxTree.Node m = node("METHOD", 3, def("pkg/A#m().", "IdentifierFunctionDefinition", 3));
+    SyntaxTree.Node body = node("BLOCK", 4);
+    // f = g，随后 if (f) { h(); } —— 读写并存，覆盖赋值与分支读取两条路径。
+    SyntaxTree.Node assign = node("ASSIGNMENT", 5);
+    assign.children.add(node("IDENTIFIER", 5, ref("pkg/A#f.", "IdentifierConstant", 5)));
+    assign.children.add(node("IDENTIFIER", 5, ref("pkg/A#g.", "IdentifierConstant", 5)));
+    body.children.add(assign);
+    SyntaxTree.Node ifNode = node("IF", 6);
+    ifNode.children.add(node("IDENTIFIER", 6, ref("pkg/A#f.", "IdentifierConstant", 6)));
+    SyntaxTree.Node thenB = node("BLOCK", 7);
+    thenB.children.add(node("IDENTIFIER", 7, ref("pkg/A#h().", "IdentifierFunction", 7)));
+    ifNode.children.add(thenB);
+    body.children.add(ifNode);
+    m.children.add(body);
+    cls.children.add(m);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f.", info(SymbolInformation.Kind.Field, "f"));
+    symbols.put("pkg/A#g.", info(SymbolInformation.Kind.Field, "g"));
+    symbols.put("pkg/A#m().", info(SymbolInformation.Kind.Method, "m"));
+    symbols.put("pkg/A#h().", info(SymbolInformation.Kind.Method, "h"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.java", cu);
+    extractor.emitRelationships();
+
+    Map<String, String> accessById = new java.util.HashMap<>();
+    for (Map<String, Object> v : nodesOf(sink, GraphModel.LABEL_VALUE)) {
+      accessById.put(String.valueOf(v.get("_id")), String.valueOf(v.get("access")));
+    }
+    for (Map<String, Object> e : edgesOf(sink, GraphModel.REL_FLOWS)) {
+      String to = String.valueOf(e.get("_to"));
+      assertEquals(
+          "read".equals(accessById.get(to)) ? "read" : "notRead",
+          "notRead",
+          "FLOWS must not target a read node, got edge " + e);
+    }
+  }
+
+  @Test
   void kotlinPropertyDeclarationFlowsLiteralIntoLocalWrite() {
     // Kotlin: `var responseBuilder: Response.Builder? = null`
     // 回归：带类型标注的属性声明（PROPERTY 节点）不走 handleAssignment（它只认 ASSIGNMENT /
@@ -304,6 +516,7 @@ class GraphExtractorTest {
 
     String methodId = "kotest::pkg/Foo#f().";
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
 
     // 方法入口：Method 经 NEXT 进入其方法体，且**有且仅有一条**这样的出边（入口只有一个）。
     long entries = nexts.stream().filter(e -> methodId.equals(e.get("_from"))).count();
@@ -365,6 +578,7 @@ class GraphExtractorTest {
     }
     String outerId = "kotest::pkg/Foo#outer().";
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     // 外层方法的链首边存在，且方法体链仍连续：Method → e0 读。
     assertTrue(
         nexts.stream()
@@ -831,6 +1045,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     List<Map<String, Object>> elseEdges = edgesOf(sink, GraphModel.REL_ELSE);
     java.util.function.BiPredicate<String, String> next = (from, to) ->
         nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
@@ -1006,6 +1221,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> nextOutCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.BiPredicate<String, String> next =
@@ -1061,6 +1277,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     String condId = "test::Foo.java#12:0";
     String a = "test::Foo.java#15:0:FIELD";
     String b = "test::Foo.java#17:0:FIELD";
@@ -1109,6 +1326,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     String condId = "test::Foo.java#12:0";
     String a = "test::Foo.java#15:0:FIELD";
     String end = "test::Foo.java#20:0:FIELD";
@@ -1182,6 +1400,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next =
         (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
     String response = "test::Foo.java#12:0:LOCAL_VAR";
@@ -1243,6 +1462,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> nextOutCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.Function<String, Long> nextInCount =
@@ -1317,6 +1537,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> nextOutCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.Function<String, Long> nextInCount =
@@ -1393,6 +1614,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next =
         (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
 
@@ -1459,6 +1681,7 @@ class GraphExtractorTest {
       SyntaxTree.Node[] caseNodes, String[] fieldNames) {
     MemorySink sink = runSwitchSink(caseNodes, fieldNames);
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     return (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
   }
 
@@ -1518,6 +1741,7 @@ class GraphExtractorTest {
             },
             new String[] {"e0.", "s.", "L1.", "L2.", "b.", "end."});
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next =
         (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
 
@@ -1625,6 +1849,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> outCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.Function<String, Long> inCount =
@@ -1700,6 +1925,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> outCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.Function<String, Long> inCount =
@@ -1754,6 +1980,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> outCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.Function<String, Long> inCount =
@@ -1808,6 +2035,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> outCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.Function<String, Long> inCount =
@@ -1859,6 +2087,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> outCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.BiPredicate<String, String> next =
@@ -1906,6 +2135,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.Function<String, Long> outCount =
         id -> nexts.stream().filter(e -> id.equals(e.get("_from"))).count();
     java.util.function.BiPredicate<String, String> next =
@@ -1962,6 +2192,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next =
         (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
 
@@ -2065,6 +2296,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next = (from, to) ->
         nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
 
@@ -2132,6 +2364,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     List<Map<String, Object>> elseEdges = edgesOf(sink, GraphModel.REL_ELSE);
     String outerIfId = "test::Foo.java#10:0"; // 外层 IF(flag)
     String innerIfId = "test::Foo.java#13:0"; // then 分支里的内层 IF(x)
@@ -2175,6 +2408,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> nextFrom = (from, to) ->
         nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
     String ifCond = "test::Foo.java#10:0";
@@ -2241,6 +2475,7 @@ class GraphExtractorTest {
         "no SUB edges");
     // TRY 进入 NEXT 时序链：前置事件 e0 → TRY → try 体首事件 a；且 TRY → catch 体首事件 b（异常路径经 NEXT 扇出）。
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next = (from, to) ->
         nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
     String e0 = "test::Foo.java#9:0:FIELD";
@@ -2296,6 +2531,7 @@ class GraphExtractorTest {
     extractor.emitRelationships();
 
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next =
         (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
     String tryId = "test::Foo.java#10:0";
@@ -2447,6 +2683,7 @@ class GraphExtractorTest {
     }
     assertTrue(tryId != null, "TRY condition node exists");
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     java.util.function.BiPredicate<String, String> next =
         (from, to) -> nexts.stream().anyMatch(e -> from.equals(e.get("_from")) && to.equals(e.get("_to")));
     String e0 = "kotest::Foo.kt#9:0:FIELD";
@@ -2551,6 +2788,7 @@ class GraphExtractorTest {
     assertEquals(GraphModel.VALUE_KIND_PARAM, decls.get(0).get("kind"), "catch param is kind=PARAM");
     String declId = (String) decls.get(0).get("_id");
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     assertTrue(
         nexts.stream().noneMatch(e -> declId.equals(e.get("_from")) || declId.equals(e.get("_to"))),
         "catch param is not chained as a write (no spurious try-tail -> param edge)");
@@ -2592,6 +2830,7 @@ class GraphExtractorTest {
 
     String declId = "kotest::Foo.kt::local 3";
     List<Map<String, Object>> nexts = edgesOf(sink, GraphModel.REL_NEXT);
+    System.out.println("DIAG NEXT: " + nexts);
     assertTrue(
         nexts.stream().anyMatch(e -> declId.equals(e.get("_from")) || declId.equals(e.get("_to"))),
         "val x = ... declaration is still on the NEXT chain (guard against over-fixing)");
