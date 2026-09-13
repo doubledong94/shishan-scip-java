@@ -438,6 +438,77 @@ class GraphExtractorTest {
   }
 
   @Test
+  void memberToMemberAssignmentFlowsValueNotReceiver() {
+    // Kotlin: `a.b = c.d`
+    // 规则：FLOWS 的源是**表达式的值**——`c.d` 的值是成员 d，不是接收者 c。
+    // c 只是"从哪个对象上取"的位置信息（属数据的分形 REF 维度），不该作为数据流的源。
+    //
+    // 回归背景：源一度用 firstValueRuntimeId（深度优先取第一个引用）→ 取到 c，
+    // 产出 `c → b` 这种「接收者流向成员」的错边。实测 okhttp DnsOverHttpsTest.kt 的
+    // `mockWebServer.protocols = bootstrapClient.protocols` 即此形态。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    // LHS: a.b（各引用给不同 col，使 runtimeId 可区分——真实树里它们列号不同）
+    SyntaxTree.OccurrenceData occA = ref("pkg/A#a.", "Identifier", 4);
+    occA.range = new ScipRange(4, 4, 4, 5);
+    SyntaxTree.OccurrenceData occB = ref("pkg/A#b.", "Identifier", 4);
+    occB.range = new ScipRange(4, 6, 4, 7);
+    SyntaxTree.OccurrenceData occC = ref("pkg/A#c.", "Identifier", 4);
+    occC.range = new ScipRange(4, 10, 4, 11);
+    SyntaxTree.OccurrenceData occD = ref("pkg/A#d.", "Identifier", 4);
+    occD.range = new ScipRange(4, 12, 4, 13);
+    SyntaxTree.Node assign = node("BINARY_EXPRESSION", 4);
+    SyntaxTree.Node lhs = node("DOT_QUALIFIED_EXPRESSION", 4);
+    SyntaxTree.Node aRef = node("REFERENCE_EXPRESSION", 4);
+    aRef.children.add(node("IDENTIFIER", 4, occA));
+    SyntaxTree.Node bRef = node("REFERENCE_EXPRESSION", 4);
+    bRef.children.add(node("IDENTIFIER", 4, occB));
+    lhs.children.add(aRef);
+    lhs.children.add(bRef);
+    assign.children.add(lhs);
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("EQ", 4));
+    assign.children.add(opRef);
+    // RHS: c.d
+    SyntaxTree.Node rhs = node("DOT_QUALIFIED_EXPRESSION", 4);
+    SyntaxTree.Node cRef = node("REFERENCE_EXPRESSION", 4);
+    cRef.children.add(node("IDENTIFIER", 4, occC));
+    SyntaxTree.Node dRef = node("REFERENCE_EXPRESSION", 4);
+    dRef.children.add(node("IDENTIFIER", 4, occD));
+    rhs.children.add(cRef);
+    rhs.children.add(dRef);
+    assign.children.add(rhs);
+    body.children.add(assign);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    for (String f : new String[] {"a.", "b.", "c.", "d."}) {
+      symbols.put("pkg/A#" + f, info(SymbolInformation.Kind.Field, f));
+    }
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    String dId = "kotest::Foo.kt#4:12:FIELD"; // RHS 成员（值）
+    String cId = "kotest::Foo.kt#4:10:FIELD"; // RHS 接收者
+    String bId = "kotest::Foo.kt#4:6:FIELD";  // LHS 成员（写目标）
+    String aId = "kotest::Foo.kt#4:4:FIELD";  // LHS 接收者
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, dId, bId), "RHS member d flows into LHS member b");
+    assertTrue(
+        !hasEdge(sink, GraphModel.REL_FLOWS, cId, bId),
+        "RHS receiver c must NOT be the flow source (c 只是取值位置，不是值)");
+  }
+
+  @Test
   void kotlinPropertyDeclarationFlowsLiteralIntoLocalWrite() {
     // Kotlin: `var responseBuilder: Response.Builder? = null`
     // 回归：带类型标注的属性声明（PROPERTY 节点）不走 handleAssignment（它只认 ASSIGNMENT /

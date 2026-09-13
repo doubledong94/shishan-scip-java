@@ -1623,7 +1623,7 @@ public final class GraphExtractor {
         // CallServerInterceptor#intercept 体内 36 个字面量有 19 个因此无出边，
         // 如 `var responseBuilder: Response.Builder? = null` 的 null）。
         for (SyntaxTree.Node rhs : declarationRhsOperands(node, parent)) {
-          String rhsId = firstValueRuntimeId(file, rhs);
+          String rhsId = resultValueRuntimeId(file, rhs);
           if (rhsId != null && !rhsId.equals(localId)) {
             writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, rhsId, GraphModel.LABEL_VALUE, localId);
           }
@@ -1759,7 +1759,8 @@ public final class GraphExtractor {
     // 写延迟到整个赋值语句(RHS 含多行表达式时)求值完再入链，保证 `x = when{…}` / `x = if(…)` 先读后写，
     // 且分支尾能以该写为合并点。用赋值节点末行作冲排边界。
     writeFlushLines.put(writeId, rangeEndLine(node));
-    String rhsId = firstValueRuntimeId(file, rhs);
+    // 源取"表达式的值"：`a.b = c.d` 里是成员 d，不是接收者 c（见 resultValueRuntimeId）。
+    String rhsId = resultValueRuntimeId(file, rhs);
     if (rhsId != null && !rhsId.equals(writeId)) {
       writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, rhsId, GraphModel.LABEL_VALUE, writeId);
     }
@@ -1892,6 +1893,30 @@ public final class GraphExtractor {
     }
     // 字面量不是 occurrence：子树无 identifier 引用时，回退找字面量节点 → LITERAL id（供 FLOWS）
     return firstLiteralNodeId(file, subtree);
+  }
+
+  /**
+   * {@code subtree} 这个**表达式的值**（而非它内部第一个出现的引用）。
+   *
+   * <p>数据流的源必须是"这个表达式求出来的值"。成员访问 {@code c.d} 的值是成员 {@code d}，
+   * 不是接收者 {@code c}——{@code c} 只是"从哪个对象上取"的位置信息（属数据的分形 REF 维度）。
+   * 用 {@link #firstValueRuntimeId} 取会拿到 {@code c}（深度优先的第一个引用），
+   * 于是 {@code a.b = c.d} 的 FLOWS 错成 {@code c → b} 而不是 {@code d → b}。
+   *
+   * <p>规则：成员访问取**最右侧**成员；其余（字面量、调用、普通引用、运算符表达式）沿用
+   * 取第一个引用的行为——它们的"值"就是其内部那个唯一的取值点。
+   */
+  private String resultValueRuntimeId(String file, SyntaxTree.Node subtree) {
+    if (subtree == null) return null;
+    if (isMemberSelectKind(subtree.kind)) {
+      // `c.d` 的值 = 成员 d：取最后一个非分隔符子节点里的值引用。
+      SyntaxTree.Node member = memberOperand(subtree);
+      if (member != null) {
+        String memberId = firstValueRuntimeId(file, member);
+        if (memberId != null) return memberId;
+      }
+    }
+    return firstValueRuntimeId(file, subtree);
   }
 
   /** 在子树里找第一个字面量节点的 LITERAL id（与 emitLiteralIfAny 用同一 id，保证 FLOWS 可连）。 */
