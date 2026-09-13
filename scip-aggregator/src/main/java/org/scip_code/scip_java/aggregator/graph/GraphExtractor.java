@@ -1706,6 +1706,18 @@ public final class GraphExtractor {
         // 与普通 `x = y` 的写节点行为一致，保证每个语句节点都有顺序关系。
         String localId = declId(project, file, symbol);
         writer.addNode(label, localId, props);
+        // RHS → LHS 的数据流。声明式赋值（`val/var x = rhs`）的 LHS 是 definition occurrence，
+        // 既不进 emitReferenceValues，也不走 handleAssignment（后者只认 ASSIGNMENT /
+        // BINARY_EXPRESSION，Kotlin 的 PROPERTY 声明不是），于是这条 FLOWS 此前完全没人建——
+        // 声明 RHS 里的字面量/表达式节点成为数据流孤点（实测 okhttp
+        // CallServerInterceptor#intercept 体内 36 个字面量有 19 个因此无出边，
+        // 如 `var responseBuilder: Response.Builder? = null` 的 null）。
+        for (SyntaxTree.Node rhs : declarationRhsOperands(node, parent)) {
+          String rhsId = firstValueRuntimeId(file, rhs);
+          if (rhsId != null && !rhsId.equals(localId)) {
+            writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, rhsId, GraphModel.LABEL_VALUE, localId);
+          }
+        }
         // 写节点延迟到 RHS 读之后再入链，保证 `val x = rhs` 先读后写。用**语句末行**作冲排边界：
         // 跨行赋值的 RHS 读在更大的行上，若按 LHS 行冲排会在第一个 RHS 读前就把写挤出(写成"先写后读")。
         // 写延迟到整个声明语句(含多行 RHS)求值完再入链，保证 `val x = <跨行 RHS>` 先读后写。
@@ -2778,6 +2790,62 @@ public final class GraphExtractor {
       if (pe > end) end = pe;
     }
     return end;
+  }
+
+  /**
+   * 声明式赋值（{@code val/var x = rhs} / javac 的 {@code field = init}）里 RHS 侧的子树，
+   * 供建 {@code RHS -[:FLOWS]-> LHS写节点}。两种前端形态不同：
+   *
+   * <ul>
+   *   <li><b>Kotlin</b>：def 挂在 LHS 的 IDENTIFIER 上，声明是它的父（{@code PROPERTY} /
+   *       {@code FUN} 参数等），RHS 是 LHS 的**兄弟**（中间隔着类型标注 {@code : T} 和 {@code =}）；
+   *   <li><b>javac</b>：def 挂在声明节点（{@code VARIABLE}）自身、initializer 是它的**子**节点，
+   *       此时 LHS 与声明同一节点，没有"兄弟 RHS"可取。
+   * </ul>
+   *
+   * <p>按 LHS 行号切分兄弟：RHS 必在 LHS 行之后（同一行的 {@code val x = null} 用列号区分不了，
+   * 故同行的兄弟也纳入——多余项不会建出错边，只会被 {@code firstValueRuntimeId} 取到同一个 id）。
+   * 跳过类型标注与 {@code =} 之类的操作符节点。
+   */
+  private static List<SyntaxTree.Node> declarationRhsOperands(
+      SyntaxTree.Node lhs, SyntaxTree.Node parent) {
+    List<SyntaxTree.Node> out = new ArrayList<>();
+    if (parent == null) return out;
+    // javac 形态：def 在声明节点自身，initializer 是子节点。
+    if (parent != lhs) {
+      for (SyntaxTree.Node child : parent.children) {
+        if (child == null || child == lhs) continue;
+        if (isDeclarationNoiseKind(child.kind)) continue;
+        out.add(child);
+      }
+      if (!out.isEmpty()) return out;
+    }
+    // Kotlin 形态：RHS 是 LHS 在父节点里的后继兄弟。
+    int lhsLine = rangeLine(lhs);
+    boolean seenLhs = false;
+    for (SyntaxTree.Node child : parent.children) {
+      if (child == null || child.kind == null) continue;
+      if (child == lhs) {
+        seenLhs = true;
+        continue;
+      }
+      if (!seenLhs) continue;
+      if (isDeclarationNoiseKind(child.kind)) continue;
+      if (rangeLine(child) < lhsLine) continue;
+      out.add(child);
+    }
+    return out;
+  }
+
+  /** 声明里不承载 RHS 值的节点：类型标注、等号/操作符、修饰符、名字等。 */
+  private static boolean isDeclarationNoiseKind(String kind) {
+    if (kind == null || kind.isEmpty()) return true;
+    return switch (kind) {
+      case "WHITE_SPACE", "EQ", "OPERATION_REFERENCE", "COLON", "TYPE_REFERENCE",
+           "USER_TYPE", "NULLABLE_TYPE", "IDENTIFIER", "MODIFIER_LIST", "VAL_KEYWORD",
+           "VAR_KEYWORD", "ANNOTATION_ENTRY", "TYPE_PARAMETER_LIST" -> true;
+      default -> false;
+    };
   }
 
   private static boolean isBlockBodyKind(String kind) {

@@ -226,6 +226,46 @@ class GraphExtractorTest {
   }
 
   @Test
+  void kotlinPropertyDeclarationFlowsLiteralIntoLocalWrite() {
+    // Kotlin: `var responseBuilder: Response.Builder? = null`
+    // 回归：带类型标注的属性声明（PROPERTY 节点）不走 handleAssignment（它只认 ASSIGNMENT /
+    // BINARY_EXPRESSION），于是声明的 RHS 字面量从未建 FLOWS 到 LHS 的写节点。
+    // 实测 okhttp CallServerInterceptor#intercept 体内 19/36 个字面量因此孤立。
+    SyntaxTree.Node cls = node("CLASS", 0);
+    cls.children.add(node("IDENTIFIER", 1, def("pkg/Foo#", "IdentifierType", 1)));
+    SyntaxTree.Node fun = node("FUN", 2);
+    fun.children.add(node("IDENTIFIER", 3, def("pkg/Foo#f().", "IdentifierFunctionDefinition", 3)));
+    SyntaxTree.Node body = node("BLOCK", 4);
+    // PROPERTY: LHS 是带 IdentifierLocal 定义的 IDENTIFIER，RHS 是 NULL 字面量。
+    SyntaxTree.Node prop = node("PROPERTY", 5);
+    prop.children.add(node("IDENTIFIER", 5, def("local 0", "IdentifierLocal", 5)));
+    prop.children.add(node("NULL", 5));
+    body.children.add(prop);
+    fun.children.add(body);
+    cls.children.add(fun);
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/Foo#", info(SymbolInformation.Kind.Class, "Foo"));
+    symbols.put("pkg/Foo#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("local 0", info(SymbolInformation.Kind.Variable, "responseBuilder"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    String litId = "kotest::Foo.kt#5:0:LITERAL";
+    String writeId = "kotest::Foo.kt::local 0";
+    assertTrue(hasNode(sink, GraphModel.LABEL_VALUE, litId), "null literal node exists");
+    assertTrue(hasNode(sink, GraphModel.LABEL_VALUE, writeId), "local write node exists");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_FLOWS, litId, writeId),
+        "property declaration's literal must FLOWS into the local's write node");
+  }
+
+  @Test
   void expressionBodiedMethodEntersBodyFromMethodNode() {
     // Kotlin 表达式体方法（无体 BLOCK）：`fun f(x: Int): Int = if (flag) { a; } else { b; }`
     // 回归：其分支块曾是 blockStack 深度 1，被误判成"方法体主块"，把分支首事件错接成
