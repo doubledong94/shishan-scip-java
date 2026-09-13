@@ -56,6 +56,15 @@ public final class GraphModel {
   public static final String VALUE_KIND_DEFAULT_VALUE = "DEFAULT_VALUE";
   public static final String VALUE_KIND_KEY_WORD_VALUE = "KEY_WORD_VALUE";
   public static final String VALUE_KIND_LITERAL = "LITERAL"; // 字面量(字符串/数字/布尔等)
+  /**
+   * 运算符节点（`&&`/`+`/`==`/`!` 等）。它是**值的汇聚点**：操作数的值 FLOWS 进它，
+   * 表达式的下游只认它——对齐旧项目 `visitExpressionLogical` 等
+   * （{@code RuntimeVisitor.cpp:1177}）返回 OPTR return 节点的语义。
+   *
+   * <p>与其它 Value 的区别：**只入 FLOWS，不入 NEXT 执行链**，也不标 read/write
+   * （旧项目同样把 OPTR 排除在 code-order 与 runtimeRead/runtimeWrite 之外）。
+   */
+  public static final String VALUE_KIND_OPERATOR = "OPERATOR";
 
   // Condition kinds (javac tree kinds).
   public static final String CONDITION_KIND_METHOD = "METHOD";

@@ -313,6 +313,14 @@ public final class GraphExtractor {
    * 直接入链会把顺序写成「写 → 读」。详见 {@link #exit} 与 emitReferenceValues。
    */
   private final java.util.List<LocalWrite> pendingPostfixWrites = new java.util.ArrayList<>();
+  /**
+   * 待收尾的运算符节点 id，enter/exit 配对（用栈支持嵌套：`(a && b) || c`）。
+   *
+   * <p>操作数 → 运算符的 FLOWS 在 {@link #exit} 里发：操作数的取值要走
+   * {@link #resultValueRuntimeId}，而它对调用表达式返回的 {@code :CALLED_RETURN} 后缀
+   * 依赖子节点 walk 时登记的返回槽——enter 阶段子节点还没走，会取到错 id。
+   */
+  private final Deque<String> pendingOperatorIds = new ArrayDeque<>();
 
   /** 在并入一个位于 {@code line} 的新事件前，先把行号更小的延迟"写"入链（同语句更后的读不受影响）。 */
   private void flushLocalWrites(String file, int line) {
@@ -1347,6 +1355,7 @@ public final class GraphExtractor {
 
     emitReferenceValues(file, node);
     emitLiteralIfAny(file, node); // 字面量是树里的节点(非 occurrence)，单独建 LITERAL 节点
+    emitOperatorIfAny(file, node); // 运算符节点：只入 FLOWS，不入 NEXT（见该方法注释）
   }
 
   /** 精确判断：该节点 kind 是否是可打印的字面量（数字/布尔/null/字符串整串等），排除模板切片。 */
@@ -1378,6 +1387,77 @@ public final class GraphExtractor {
     props.put("access", "read");
     writer.addNode(GraphModel.LABEL_VALUE, id, props);
     appendChainEvent(file, id, GraphModel.LABEL_VALUE, rangeLine(node)); // 顺序 NEXT
+  }
+
+  /** 该节点是否是一个运算符（两个前端的形态都归到这里判定）。 */
+  private static boolean isOperatorKind(String kind) {
+    if (kind == null) return false;
+    return NodeKind.OPERATOR_KINDS.contains(NodeKind.canonical(kind));
+  }
+
+  /**
+   * 运算符原文：Kotlin 取 {@code OPERATION_REFERENCE} 子节点里的 token，javac 取节点自身 kind。
+   * 都取不到（如 Kotlin 自定义中缀函数，token 是裸 {@code IDENTIFIER}）返回 null。
+   */
+  private static String operatorToken(SyntaxTree.Node node) {
+    for (SyntaxTree.Node child : node.children) {
+      if (child == null || !"OPERATION_REFERENCE".equals(child.kind)) continue;
+      for (SyntaxTree.Node g : child.children) {
+        if (g == null || g.kind == null || g.kind.isEmpty()) continue;
+        // Kotlin `!!`：不影响值的透明包装，不建节点（见 unwrapValueTransparent）。
+        if ("EXCLEXCL".equals(g.kind)) return null;
+        String sym = NodeKind.operatorSymbol(g.kind);
+        if (sym != null) return sym;
+      }
+    }
+    return NodeKind.operatorSymbol(NodeKind.canonical(node.kind));
+  }
+
+  /**
+   * 该运算符节点**将会**使用的 id，若它确实会建节点的话；否则 null。
+   *
+   * <p>刻意不依赖 {@link #operatorIds}（那要求节点已建）——取值可能发生在建节点**之前**：
+   * `val x = a && b` 的 LHS def 挂在 IDENTIFIER 上，走 createDeclaration 时 RHS 的
+   * BINARY_EXPRESSION 还没被 walk 到，此刻查 operatorIds 必然落空，取值就会退回
+   * firstValueRuntimeId 而取到第一个操作数（原 bug 形态）。故这里只做**纯函数式**判定。
+   */
+  private String operatorNodeId(String file, SyntaxTree.Node node) {
+    if (node == null || node.range == null || !isOperatorKind(node.kind)) return null;
+    if (operatorToken(node) == null) return null; // 认不出原文 → 不建节点，也就没有 id
+    return runtimeId(project, file, node.range, GraphModel.VALUE_KIND_OPERATOR);
+  }
+
+  /**
+   * 若当前节点是运算符，为之建一个 {@code kind=OPERATOR} 的 Value 节点。
+   *
+   * <p>语义对齐旧项目的 {@code visitExpressionLogical}/{@code visitExpressionArithmetical} 等
+   * （{@code RuntimeVisitor.cpp:1177} 起）：运算符是**值的汇聚点**——各操作数 FLOWS 进它，
+   * 表达式的下游只认它。于是 `a && b` 的流是 `a → [&&] ← b`，而不是 `a → 下游` 或
+   * （此前的错法）`接收者 → 下游`。
+   *
+   * <p>**只入 FLOWS，不入 NEXT**：不调用 appendChainEvent，也不进 writeRuntimeIds/
+   * declarationIds。旧项目同样把 OPTR 节点排除在 code-order 与 read/write 之外
+   * （{@code PrologDataBaseGen.cpp:438,443,469,475}）。
+   *
+   * <p>操作数 → 运算符的边不在这里发（子节点还没走），见 {@link #exit}。
+   */
+  private void emitOperatorIfAny(String file, SyntaxTree.Node node) {
+    if (node == null || node.range == null || !isOperatorKind(node.kind)) return;
+    String id = operatorNodeId(file, node);
+    if (id == null) return; // 认不出运算符原文（如自定义中缀函数）→ 不建，宁少勿错
+    Map<String, Object> props = new LinkedHashMap<>();
+    props.put("name", operatorToken(node));
+    props.put("symbol", "");
+    props.put("file", file);
+    props.put("line", rangeLine(node));
+    props.put("col", rangeCol(node));
+    props.put("colEnd", rangeColEnd(node));
+    props.put("kind", GraphModel.VALUE_KIND_OPERATOR);
+    // 既非读也非写，是值的合成点。不用 "read"：那会让 FLOWS 指向一个 read 节点，
+    // 触发 flowsNeverTargetsAReadNode 那条"数据流不得流向读取点"的不变量。
+    props.put("access", "operand");
+    writer.addNode(GraphModel.LABEL_VALUE, id, props);
+    pendingOperatorIds.push(id);
   }
 
   /**
@@ -1427,6 +1507,19 @@ public final class GraphExtractor {
     if (!pendingPostfixWrites.isEmpty()) {
       for (LocalWrite w : pendingPostfixWrites) appendChainEvent(file, w.id, w.label, w.line);
       pendingPostfixWrites.clear();
+    }
+    // 运算符收尾：子节点（操作数）已走完，此刻取各操作数的值才准——尤其是调用表达式，
+    // 其 `:CALLED_RETURN` 后缀依赖子节点 walk 时登记的返回槽。
+    if (isOperatorKind(node.kind) && !pendingOperatorIds.isEmpty()) {
+      String opId = pendingOperatorIds.pop();
+      for (SyntaxTree.Node child : node.children) {
+        if (child == null || child.kind == null) continue;
+        if (child.kind.equals("WHITE_SPACE") || child.kind.equals("OPERATION_REFERENCE")) continue;
+        String src = resultValueRuntimeId(file, child);
+        if (src != null && !src.equals(opId)) {
+          writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, src, GraphModel.LABEL_VALUE, opId);
+        }
+      }
     }
     if (isConditionKind(node.kind) && !conds.isEmpty()) conds.pop();
     if (isMethodKind(node.kind)) {
@@ -1912,6 +2005,16 @@ public final class GraphExtractor {
     // 不穿透会让 `val a = b.c!!` 取到"第一个引用" b，而不是成员 c。
     SyntaxTree.Node inner = unwrapValueTransparent(subtree);
     if (inner != subtree) return resultValueRuntimeId(file, inner);
+    // 运算符表达式的值 = 它的运算符节点（各操作数汇聚于此）。这正是修复
+    // `x = a && b` 把源错取成接收者的关键：下游只认 [&&]，不再取某个操作数。
+    String opId = operatorNodeId(file, subtree);
+    if (opId != null) return opId;
+    // 调用表达式的值 = 它的返回值槽 CALLED_RETURN。不取内部第一个引用——那会取到
+    // 实参（`f(a.b)` 取到 a），正是 `A.permitsRequestBody(request.method) && …`
+    // 把源错取成 request 的根因。enterInvocation 用同一 id 建槽，故必然连得上。
+    if (isInvocationKind(subtree.kind) && subtree.range != null) {
+      return runtimeId(project, file, subtree.range, GraphModel.VALUE_KIND_CALLED_RETURN);
+    }
     if (isMemberSelectKind(subtree.kind)) {
       // `c.d` 的值 = 成员 d：取最后一个非分隔符子节点里的值引用。
       SyntaxTree.Node member = memberOperand(subtree);

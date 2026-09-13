@@ -74,4 +74,125 @@ public final class NodeKind {
     if (kind == null) return null;
     return KOTLIN_CANON.getOrDefault(kind, kind);
   }
+
+  // ---------------------------------------------------------------------------
+  // 运算符（OPTR）词表 —— 对齐旧项目 RuntimeVisitor 的各 visitExpression* 方法
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 运算符节点的 kind（归一化名）。
+   *
+   * <p>两个前端形态不同：
+   *
+   * <ul>
+   *   <li><b>javac</b>：表达式节点**自身**就是运算符，子节点只有操作数——如 {@code PLUS}、
+   *       {@code CONDITIONAL_OR}、{@code NOT_EQUAL_TO}。
+   *   <li><b>Kotlin</b>：统一的包装节点 {@code BINARY_EXPRESSION}/{@code PREFIX_EXPRESSION}/
+   *       {@code POSTFIX_EXPRESSION}，运算符原文在 {@code OPERATION_REFERENCE} 子节点的
+   *       {@code ANDAND}/{@code OROR} 等 token 里。
+   * </ul>
+   *
+   * <p>不含 Kotlin {@code EXCLEXCL}（`!!`）与 {@code ELVIS}（`?:`）：前者是**不影响值的透明
+   * 包装**（见 GraphExtractor#unwrapValueTransparent），后者取左操作数的值。给它们建节点会让
+   * 取值逻辑取到运算符节点而非真实值。
+   */
+  public static final java.util.Set<String> OPERATOR_KINDS =
+      java.util.Set.of(
+          // javac（Java 名即规范名，canonical 幂等透传）
+          "PLUS",
+          "MINUS",
+          "MULTIPLY",
+          "DIVIDE",
+          "REMAINDER",
+          "CONDITIONAL_AND",
+          "CONDITIONAL_OR",
+          "AND",
+          "OR",
+          "XOR",
+          "EQUAL_TO",
+          "NOT_EQUAL_TO",
+          "LESS_THAN",
+          "GREATER_THAN",
+          "LESS_THAN_EQUAL",
+          "GREATER_THAN_EQUAL",
+          "LEFT_SHIFT",
+          "RIGHT_SHIFT",
+          "UNSIGNED_RIGHT_SHIFT",
+          "CONDITIONAL_EXPRESSION",
+          "INSTANCE_OF",
+          "UNARY_MINUS",
+          "UNARY_PLUS",
+          "LOGICAL_COMPLEMENT",
+          "BITWISE_COMPLEMENT",
+          "POSTFIX_INCREMENT",
+          "POSTFIX_DECREMENT",
+          "PREFIX_INCREMENT",
+          "PREFIX_DECREMENT",
+          // Kotlin（包装节点自身；真正的运算符 token 决定显示名）
+          "BINARY_EXPRESSION",
+          "PREFIX_EXPRESSION",
+          "POSTFIX_EXPRESSION");
+
+  /**
+   * 运算符 token / kind → 图上显示的符号原文（`&&`、`+`、`!=`）。
+   *
+   * <p>Kotlin 传 {@code OPERATION_REFERENCE} 里的 token（{@code ANDAND}），javac 传节点自身
+   * 的 kind（{@code CONDITIONAL_AND}）——两者都命中此表。未收录的 token（如 Kotlin 自定义
+   * 中缀函数，实测其 token 为 {@code IDENTIFIER}）返回 {@code null}，调用方据此**跳过建节点**：
+   * 宁可少一个节点，也不要给出一个没有运算符原文的错误名字。
+   */
+  public static String operatorSymbol(String tokenOrKind) {
+    if (tokenOrKind == null) return null;
+    return OPERATOR_SYMBOLS.get(tokenOrKind);
+  }
+
+  private static final Map<String, String> OPERATOR_SYMBOLS =
+      Map.ofEntries(
+          // Kotlin OPERATION_REFERENCE token
+          Map.entry("ANDAND", "&&"),
+          Map.entry("OROR", "||"),
+          Map.entry("EQEQ", "=="),
+          Map.entry("EXCLEQ", "!="),
+          Map.entry("EXCL", "!"),
+          Map.entry("GT", ">"),
+          Map.entry("LT", "<"),
+          Map.entry("GTEQ", ">="),
+          Map.entry("LTEQ", "<="),
+          Map.entry("PLUS", "+"),
+          Map.entry("MINUS", "-"),
+          Map.entry("MUL", "*"),
+          Map.entry("DIV", "/"),
+          Map.entry("PERC", "%"),
+          Map.entry("PLUSPLUS", "++"),
+          Map.entry("MINUSMINUS", "--"),
+          Map.entry("AND", "&"),
+          Map.entry("OR", "|"),
+          Map.entry("XOR", "^"),
+          Map.entry("SHL", "<<"),
+          Map.entry("SHR", ">>"),
+          // javac kind
+          Map.entry("CONDITIONAL_AND", "&&"),
+          Map.entry("CONDITIONAL_OR", "||"),
+          Map.entry("EQUAL_TO", "=="),
+          Map.entry("NOT_EQUAL_TO", "!="),
+          Map.entry("GREATER_THAN", ">"),
+          Map.entry("LESS_THAN", "<"),
+          Map.entry("GREATER_THAN_EQUAL", ">="),
+          Map.entry("LESS_THAN_EQUAL", "<="),
+          Map.entry("MULTIPLY", "*"),
+          Map.entry("DIVIDE", "/"),
+          Map.entry("REMAINDER", "%"),
+          Map.entry("UNARY_MINUS", "-"),
+          Map.entry("UNARY_PLUS", "+"),
+          Map.entry("LOGICAL_COMPLEMENT", "!"),
+          Map.entry("BITWISE_COMPLEMENT", "~"),
+          Map.entry("LEFT_SHIFT", "<<"),
+          Map.entry("RIGHT_SHIFT", ">>"),
+          Map.entry("UNSIGNED_RIGHT_SHIFT", ">>>"),
+          Map.entry("CONDITIONAL_EXPRESSION", "?:"),
+          Map.entry("INSTANCE_OF", "instanceof"),
+          Map.entry("POSTFIX_INCREMENT", "++"),
+          Map.entry("POSTFIX_DECREMENT", "--"),
+          Map.entry("PREFIX_INCREMENT", "++"),
+          Map.entry("PREFIX_DECREMENT", "--"));
 }

@@ -3200,4 +3200,332 @@ class GraphExtractorTest {
     assertEquals(1, reads.size(), "one read of local 67");
     assertEquals("sink", reads.get(0).get("name"), "local param read uses source name, not bare number");
   }
+
+  // ---------------------------------------------------------------------------
+  // 运算符节点（对齐旧项目 visitExpressionLogical 等：运算符是值的汇聚点，只入 FLOWS 不入 NEXT）
+  // ---------------------------------------------------------------------------
+
+  /** 运算符节点（kind=OPERATOR）列表。 */
+  private static List<Map<String, Object>> operatorNodes(MemorySink sink) {
+    return nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+        .filter(v -> GraphModel.VALUE_KIND_OPERATOR.equals(v.get("kind")))
+        .toList();
+  }
+
+  /** 某节点是否出现在任何 NEXT 边的任一端。 */
+  private static boolean touchesNext(MemorySink sink, String id) {
+    return edgesOf(sink, GraphModel.REL_NEXT).stream()
+        .anyMatch(e -> id.equals(e.get("_from")) || id.equals(e.get("_to")));
+  }
+
+  @Test
+  void logicalAndBecomesFlowHubForBothOperands() {
+    // Kotlin: `val ok = a && b`
+    // 对齐旧项目 visitExpressionLogical（RuntimeVisitor.cpp:1177）：两个操作数都流进同一个
+    // 运算符节点，且返回的是**运算符节点**而非任一操作数。故下游只认 [&&]。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node bin = node("BINARY_EXPRESSION", 4);
+    bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("ANDAND", 4));
+    bin.children.add(opRef);
+    bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
+    body.children.add(bin);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+    symbols.put("pkg/A#b.", info(SymbolInformation.Kind.Field, "b"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    assertEquals(1, ops.size(), "exactly one operator node for `a && b`");
+    Map<String, Object> op = ops.get(0);
+    assertEquals("&&", op.get("name"), "operator node displays the operator text");
+    String opId = String.valueOf(op.get("_id"));
+
+    // 两个操作数各自 FLOWS 进运算符节点。
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, "kotest::Foo.kt#4:0:FIELD", opId), "a flows into [&&]");
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, "kotest::Foo.kt#4:0:FIELD", opId), "b flows into [&&]");
+    // 核心要求：运算符节点**只入 FLOWS，不入 NEXT**。
+    assertFalse(touchesNext(sink, opId), "operator node must not participate in the NEXT chain");
+  }
+
+  @Test
+  void javacStyleOperatorUsesNodeKindAsToken() {
+    // javac: `a || b` —— 运算符是节点自身（CONDITIONAL_OR），子节点只有操作数、没有
+    // OPERATION_REFERENCE，故显示名只能由 node.kind 反查。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node m = node("METHOD", 2, def("pkg/A#m().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node bin = node("CONDITIONAL_OR", 4);
+    bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
+    bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
+    body.children.add(bin);
+    m.children.add(body);
+    cls.children.add(m);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#m().", info(SymbolInformation.Kind.Method, "m"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+    symbols.put("pkg/A#b.", info(SymbolInformation.Kind.Field, "b"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "test", symbols);
+    extractor.extractFile("Foo.java", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    assertEquals(1, ops.size(), "one operator node for javac `a || b`");
+    assertEquals("||", ops.get(0).get("name"), "javac kind maps to the operator symbol");
+    String opId = String.valueOf(ops.get(0).get("_id"));
+    assertFalse(touchesNext(sink, opId), "operator node must not participate in the NEXT chain");
+  }
+
+  @Test
+  void noOperatorNodeForMemberAccessIndexOrBangBang() {
+    // 回归护栏：`a.b`（REF 语义）、`a[i]`（INDEX 语义）、`x!!`（透明包装）都不该建运算符节点。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    // a.b
+    SyntaxTree.Node dot = node("DOT_QUALIFIED_EXPRESSION", 4);
+    dot.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
+    dot.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
+    body.children.add(dot);
+    // x!!
+    SyntaxTree.Node bang = node("POSTFIX_EXPRESSION", 5);
+    bang.children.add(node("IDENTIFIER", 5, ref("pkg/A#x.", "IdentifierConstant", 5)));
+    SyntaxTree.Node bangOp = node("OPERATION_REFERENCE", 5);
+    bangOp.children.add(node("EXCLEXCL", 5));
+    bang.children.add(bangOp);
+    body.children.add(bang);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    for (String f : new String[] {"a.", "b.", "x."}) {
+      symbols.put("pkg/A#" + f, info(SymbolInformation.Kind.Field, f));
+    }
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    assertEquals(
+        0,
+        operatorNodes(sink).size(),
+        "member access / `!!` must not become operator nodes: " + operatorNodes(sink));
+  }
+
+  @Test
+  void logicalAndHubStopsReceiverFromBeingFlowSource() {
+    // 复刻 okhttp CallServerInterceptor 的
+    //   `val hasRequestBody = HttpMethod.permitsRequestBody(request.method) && requestBody != null`
+    // 回归：源一度取成接收者 request（@41:55），产出 request → hasRequestBody 的错边。
+    // 正确语义：permitsRequestBody()# 与 requestBody 汇入 [&&]，下游只认 [&&]。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    SyntaxTree.Node bin = node("BINARY_EXPRESSION", 4);
+    bin.range = new ScipRange(4, 25, 4, 93);
+    // 左操作数：permitsRequestBody(request.method)
+    SyntaxTree.Node leftCall = node("CALL_EXPRESSION", 4);
+    leftCall.range = new ScipRange(4, 25, 4, 70);
+    leftCall.children.add(
+        node("OPERATION_REFERENCE", 4, ref("pkg/A#permitsRequestBody().", "IdentifierFunction", 4)));
+    SyntaxTree.Node argList = node("VALUE_ARGUMENT_LIST", 4);
+    SyntaxTree.Node va = node("VALUE_ARGUMENT", 4);
+    SyntaxTree.Node reqMethod = node("DOT_QUALIFIED_EXPRESSION", 4);
+    reqMethod.range = new ScipRange(4, 55, 4, 69);
+    SyntaxTree.OccurrenceData occRequest = ref("pkg/A#request.", "IdentifierLocal", 4);
+    occRequest.range = new ScipRange(4, 55, 4, 62);
+    SyntaxTree.OccurrenceData occMethod = ref("pkg/A#method.", "IdentifierConstant", 4);
+    occMethod.range = new ScipRange(4, 63, 4, 69);
+    reqMethod.children.add(node("IDENTIFIER", 4, occRequest));
+    reqMethod.children.add(node("IDENTIFIER", 4, occMethod));
+    va.children.add(reqMethod);
+    argList.children.add(va);
+    leftCall.children.add(argList);
+    bin.children.add(leftCall);
+    // 运算符
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("ANDAND", 4));
+    bin.children.add(opRef);
+    // 右操作数：requestBody != null
+    SyntaxTree.Node cmp = node("BINARY_EXPRESSION", 4);
+    cmp.range = new ScipRange(4, 74, 4, 93);
+    SyntaxTree.OccurrenceData occRequestBody = ref("pkg/A#requestBody.", "IdentifierConstant", 4);
+    occRequestBody.range = new ScipRange(4, 74, 4, 85);
+    cmp.children.add(node("IDENTIFIER", 4, occRequestBody));
+    SyntaxTree.Node cmpOp = node("OPERATION_REFERENCE", 4);
+    cmpOp.children.add(node("EXCLEQ", 4));
+    cmp.children.add(cmpOp);
+    cmp.children.add(node("NULL", 4));
+    bin.children.add(cmp);
+    body.children.add(bin);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#permitsRequestBody().", info(SymbolInformation.Kind.Method, "permitsRequestBody"));
+    for (String f : new String[] {"request.", "method.", "requestBody."}) {
+      symbols.put("pkg/A#" + f, info(SymbolInformation.Kind.Field, f));
+    }
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    // 两个运算符：内层 `!=`、外层 `&&`。
+    assertEquals(2, ops.size(), "both `!=` and `&&` become operator nodes: " + ops);
+    String andId =
+        ops.stream()
+            .filter(o -> "&&".equals(o.get("name")))
+            .map(o -> String.valueOf(o.get("_id")))
+            .findFirst()
+            .orElseThrow();
+    String neqId =
+        ops.stream()
+            .filter(o -> "!=".equals(o.get("name")))
+            .map(o -> String.valueOf(o.get("_id")))
+            .findFirst()
+            .orElseThrow();
+
+    String request = "kotest::Foo.kt#4:55:LOCAL_VAR"; // 接收者（实参里的 request）
+    String callReturn = "kotest::Foo.kt#4:25:CALLED_RETURN";
+    String requestBody = "kotest::Foo.kt#4:74:FIELD";
+
+    // 内层 `requestBody != null` 的源是 requestBody 读。
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, requestBody, neqId), "requestBody flows into [! =]");
+    // 外层 `&&` 的两个操作数：调用返回 与 内层 `!=` 节点。
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, callReturn, andId), "permitsRequestBody()# flows into [&&]");
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, neqId, andId), "inner [! =] flows into [&&]");
+    // 核心回归：接收者 request 不是 [&&] 的源。
+    assertFalse(
+        hasEdge(sink, GraphModel.REL_FLOWS, request, andId),
+        "receiver `request` must not be a flow source of [&&]");
+  }
+
+  @Test
+  void declarationRhsFlowsFromOperatorNodeNotFirstOperand() {
+    // Kotlin: `val ok = a && b`
+    // 回归：LHS 的 def 挂在 IDENTIFIER 上，走 createDeclaration 处理声明时，RHS 的
+    // BINARY_EXPRESSION **还没被 walk 到**——此刻若靠"已建节点集合"判定运算符是否存在，
+    // 必然落空，取值退回 firstValueRuntimeId 而取到第一个操作数 a，产出 `a → ok` 的错边。
+    // 故判定必须是纯函数式的（见 operatorNodeId）。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node prop = node("PROPERTY", 4);
+    prop.range = new ScipRange(4, 4, 4, 21);
+    prop.children.add(node("val", 4));
+    prop.children.add(node("IDENTIFIER", 4, def("local 8", "IdentifierLocal", 4)));
+    prop.children.add(node("EQ", 4));
+    SyntaxTree.Node bin = node("BINARY_EXPRESSION", 4);
+    bin.range = new ScipRange(4, 13, 4, 21);
+    SyntaxTree.Node aRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occA = ref("pkg/A#a.", "IdentifierConstant", 4);
+    occA.range = new ScipRange(4, 13, 4, 14);
+    aRef.children.add(node("IDENTIFIER", 4, occA));
+    bin.children.add(aRef);
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("ANDAND", 4));
+    bin.children.add(opRef);
+    SyntaxTree.Node bRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occB = ref("pkg/A#b.", "IdentifierConstant", 4);
+    occB.range = new ScipRange(4, 18, 4, 19);
+    bRef.children.add(node("IDENTIFIER", 4, occB));
+    bin.children.add(bRef);
+    prop.children.add(bin);
+    body.children.add(prop);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+    symbols.put("pkg/A#b.", info(SymbolInformation.Kind.Field, "b"));
+    symbols.put("Foo.kt local 8", info(SymbolInformation.Kind.Variable, "ok"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    assertEquals(1, ops.size(), "one operator node for `a && b`");
+    String opId = String.valueOf(ops.get(0).get("_id"));
+    String okId = "kotest::Foo.kt::local 8";
+    String aId = "kotest::Foo.kt#4:13:FIELD";
+
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, opId, okId), "[&&] flows into the declared local");
+    assertFalse(
+        hasEdge(sink, GraphModel.REL_FLOWS, aId, okId),
+        "first operand `a` must NOT flow straight into the local (operator must be the source)");
+  }
+
+  @Test
+  void operatorNodeIsNotMarkedReadSoFlowsInvariantHolds() {
+    // 运算符节点是 FLOWS 的目标。若标 access=read，会撞上 flowsNeverTargetsAReadNode
+    // 那条"数据流不得流向读取点"的不变量——故记作 operand（既非读也非写，是值的合成点）。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node bin = node("BINARY_EXPRESSION", 4);
+    bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("ANDAND", 4));
+    bin.children.add(opRef);
+    bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
+    body.children.add(bin);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+    symbols.put("pkg/A#b.", info(SymbolInformation.Kind.Field, "b"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    for (Map<String, Object> op : operatorNodes(sink)) {
+      assertFalse("read".equals(op.get("access")), "operator node must not be marked read");
+    }
+  }
 }
