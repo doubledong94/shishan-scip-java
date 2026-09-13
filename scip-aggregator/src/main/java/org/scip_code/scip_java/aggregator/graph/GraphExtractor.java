@@ -1908,15 +1908,51 @@ public final class GraphExtractor {
    */
   private String resultValueRuntimeId(String file, SyntaxTree.Node subtree) {
     if (subtree == null) return null;
+    // 穿透不改变值的透明包装：`x!!`（非空断言）、`(x)`（括号）等的值就是其内层的值。
+    // 不穿透会让 `val a = b.c!!` 取到"第一个引用" b，而不是成员 c。
+    SyntaxTree.Node inner = unwrapValueTransparent(subtree);
+    if (inner != subtree) return resultValueRuntimeId(file, inner);
     if (isMemberSelectKind(subtree.kind)) {
       // `c.d` 的值 = 成员 d：取最后一个非分隔符子节点里的值引用。
       SyntaxTree.Node member = memberOperand(subtree);
       if (member != null) {
-        String memberId = firstValueRuntimeId(file, member);
+        String memberId = resultValueRuntimeId(file, member);
         if (memberId != null) return memberId;
       }
     }
     return firstValueRuntimeId(file, subtree);
+  }
+
+  /**
+   * 若该节点是**不改变值的透明包装**，返回其内层表达式；否则原样返回。
+   *
+   * <p>覆盖：Kotlin 的 {@code x!!}（POSTFIX_EXPRESSION + EXCLEXCL）、{@code (x)}（PARENTHESIZED）。
+   * 这些包装只是语法标记，表达式的值就是内层的值。
+   */
+  private static SyntaxTree.Node unwrapValueTransparent(SyntaxTree.Node node) {
+    if (node == null || node.kind == null) return node;
+    String k = NodeKind.canonical(node.kind);
+    boolean isPostfix = "POSTFIX_EXPRESSION".equals(k);
+    boolean isParen = "PARENTHESIZED".equals(k) || "PARENTHESIZED_EXPRESSION".equals(k);
+    if (!isPostfix && !isParen) return node;
+    // POSTFIX 只在运算符是"非空断言"这类不影响值的才算透明；`x++` 会改变语义，不能穿透。
+    if (isPostfix) {
+      boolean transparent = false;
+      for (SyntaxTree.Node c : node.children) {
+        if (c.kind == null || !c.kind.equals("OPERATION_REFERENCE")) continue;
+        for (SyntaxTree.Node g : c.children) {
+          if ("EXCLEXCL".equals(g.kind)) transparent = true;
+        }
+      }
+      if (!transparent) return node;
+    }
+    // 取第一个非运算符、非空白子节点作为内层表达式。
+    for (SyntaxTree.Node c : node.children) {
+      if (c.kind == null || c.kind.isEmpty() || c.kind.equals("WHITE_SPACE")) continue;
+      if (c.kind.equals("OPERATION_REFERENCE")) continue;
+      return c;
+    }
+    return node;
   }
 
   /** 在子树里找第一个字面量节点的 LITERAL id（与 emitLiteralIfAny 用同一 id，保证 FLOWS 可连）。 */

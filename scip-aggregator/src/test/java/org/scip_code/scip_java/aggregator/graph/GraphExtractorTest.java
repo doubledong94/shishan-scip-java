@@ -509,6 +509,67 @@ class GraphExtractorTest {
   }
 
   @Test
+  void bangBangAssertionIsTransparentForFlowSource() {
+    // Kotlin: `val e = realChain.exchange!!`
+    // `!!`（非空断言）不改变值，RHS 的值仍是成员 exchange。若不穿透这层包装，
+    // 取值会回落到"第一个引用" realChain，产出 `realChain → e` 的错边。
+    // 实测 okhttp CallServerInterceptor.kt 的 `val exchange = realChain.exchange!!`。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    SyntaxTree.OccurrenceData lhsOcc = def("local 0", "IdentifierLocal", 4);
+    lhsOcc.range = new ScipRange(4, 8, 4, 9);
+    SyntaxTree.OccurrenceData rcOcc = ref("pkg/A#realChain.", "Identifier", 4);
+    rcOcc.range = new ScipRange(4, 12, 4, 21);
+    SyntaxTree.OccurrenceData exOcc = ref("pkg/A#exchange.", "Identifier", 4);
+    exOcc.range = new ScipRange(4, 22, 4, 30);
+
+    SyntaxTree.Node prop = node("PROPERTY", 4);
+    prop.children.add(node("IDENTIFIER", 4, lhsOcc));
+    prop.children.add(node("EQ", 4));
+    // POSTFIX_EXPRESSION > [DOT_QUALIFIED_EXPRESSION, OPERATION_REFERENCE > EXCLEXCL]
+    SyntaxTree.Node postfix = node("POSTFIX_EXPRESSION", 4);
+    SyntaxTree.Node dot = node("DOT_QUALIFIED_EXPRESSION", 4);
+    SyntaxTree.Node rcRef = node("REFERENCE_EXPRESSION", 4);
+    rcRef.children.add(node("IDENTIFIER", 4, rcOcc));
+    SyntaxTree.Node exRef = node("REFERENCE_EXPRESSION", 4);
+    exRef.children.add(node("IDENTIFIER", 4, exOcc));
+    dot.children.add(rcRef);
+    dot.children.add(exRef);
+    postfix.children.add(dot);
+    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
+    opRef.children.add(node("EXCLEXCL", 4));
+    postfix.children.add(opRef);
+    prop.children.add(postfix);
+    body.children.add(prop);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#realChain.", info(SymbolInformation.Kind.Field, "realChain"));
+    symbols.put("pkg/A#exchange.", info(SymbolInformation.Kind.Field, "exchange"));
+    symbols.put("local 0", info(SymbolInformation.Kind.Variable, "exchange"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    String memberId = "kotest::Foo.kt#4:22:FIELD";   // exchange（成员，值）
+    String receiverId = "kotest::Foo.kt#4:12:FIELD"; // realChain（接收者）
+    String localId = "kotest::Foo.kt::local 0";
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, memberId, localId), "member exchange flows into e");
+    assertTrue(
+        !hasEdge(sink, GraphModel.REL_FLOWS, receiverId, localId),
+        "receiver realChain must NOT be the flow source (`!!` is transparent)");
+  }
+
+  @Test
   void kotlinPropertyDeclarationFlowsLiteralIntoLocalWrite() {
     // Kotlin: `var responseBuilder: Response.Builder? = null`
     // 回归：带类型标注的属性声明（PROPERTY 节点）不走 handleAssignment（它只认 ASSIGNMENT /
