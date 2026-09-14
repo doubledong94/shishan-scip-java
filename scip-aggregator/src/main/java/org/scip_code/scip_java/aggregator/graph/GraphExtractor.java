@@ -1431,18 +1431,46 @@ public final class GraphExtractor {
    */
   private String operatorNodeId(String file, SyntaxTree.Node node) {
     if (node == null || !isOperatorKind(node.kind)) return null;
-    // **用运算符 token 自己的 range，不用表达式节点的 range**：左结合链 `a + b + c + d` 会嵌套成
-    // `((a+b)+c)+d`，三层 BINARY_EXPRESSION 的起点列全都是 `a` 所在的列，用表达式 range 会让
-    // 三个运算符 id 完全相同、合并成一个节点（实测 okhttp RunSurvey.kt:96 的 4 个 `+` 塌成 1 个，
-    // 入边 4 条全挤在同一个节点上）。token 的位置天然互不相同。
-    // javac 没有 OPERATION_REFERENCE（运算符即节点自身），退回用节点 range——javac 的
-    // BINARY 表达式起点同样是左操作数，故同样有碰撞风险，但 javac 用 "运算符节点" 的
-    // 语义需要另找位置，暂记此处：见下方 fallback。
-    SyntaxTree.Node opRef = operationReference(node);
-    ScipRange range = opRef != null && opRef.range != null ? opRef.range : node.range;
-    if (range == null) return null;
     if (operatorToken(node) == null) return null; // 认不出原文 → 不建节点，也就没有 id
+    ScipRange range = operatorRange(node);
+    if (range == null) return null;
     return runtimeId(project, file, range, GraphModel.VALUE_KIND_OPERATOR);
+  }
+
+  /**
+   * 运算符**自身**在源码里的位置。两个前端取法不同：
+   *
+   * <ul>
+   *   <li><b>Kotlin</b>：{@code OPERATION_REFERENCE} 子节点的 range 就是 token 的位置。
+   *   <li><b>javac</b>：没有 token 节点，但**操作数之间的空隙就是运算符**——
+   *       {@code a + b} 的节点 range 是 [a起, b止]，左操作数止于运算符前、右操作数始于运算符后，
+   *       故运算符落在 {@code [左操作数末列, 右操作数首列)}，取其首列。
+   * </ul>
+   *
+   * <p>**不能退回用表达式节点自身的 range**：左结合链 {@code a + b + c + d} 解析成
+   * {@code ((a+b)+c)+d}，三层节点的起点列全是 {@code a} 那列，id 会完全相同、合并成一个节点
+   * （实测 okhttp RunSurvey.kt:96 的 4 个 {@code +} 塌成 1 个；javac 侧
+   * OkHttpContributors.java:58 的连加同样塌）。
+   */
+  private static ScipRange operatorRange(SyntaxTree.Node node) {
+    SyntaxTree.Node opRef = operationReference(node);
+    if (opRef != null && opRef.range != null) return opRef.range;
+    // javac：取「左操作数末列 → 右操作数首列」这个空隙的首列。
+    List<SyntaxTree.Node> operands = new ArrayList<>();
+    for (SyntaxTree.Node c : node.children) {
+      if (c == null || c.range == null) continue;
+      operands.add(c);
+    }
+    if (operands.size() >= 2) {
+      SyntaxTree.Node left = operands.get(0);
+      SyntaxTree.Node right = operands.get(operands.size() - 1);
+      if (left.range.endLine() == right.range.startLine()
+          && left.range.endCharacter() <= right.range.startCharacter()) {
+        return ScipRange.singleLine(
+            right.range.startLine(), left.range.endCharacter(), right.range.startCharacter());
+      }
+    }
+    return node.range;
   }
 
   /** 该运算符节点的 {@code OPERATION_REFERENCE} 子节点（Kotlin 形态），无则 null。 */
@@ -1471,10 +1499,10 @@ public final class GraphExtractor {
     if (node == null || node.range == null || !isOperatorKind(node.kind)) return;
     String id = operatorNodeId(file, node);
     if (id == null) return; // 认不出运算符原文（如自定义中缀函数）→ 不建，宁少勿错
-    // 位置取运算符 token 自己的 range（与 operatorNodeId 一致），否则左结合链上多个运算符
+    // 位置取运算符自己的 range（与 operatorNodeId 同一处判定），否则左结合链上多个运算符
     // 会共享同一个 col，图上叠在一起、id 也对不上。
-    SyntaxTree.Node opRef = operationReference(node);
-    ScipRange r = opRef != null && opRef.range != null ? opRef.range : node.range;
+    ScipRange r = operatorRange(node);
+    if (r == null) return;
     Map<String, Object> props = new LinkedHashMap<>();
     props.put("name", operatorToken(node));
     props.put("symbol", "");

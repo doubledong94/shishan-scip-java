@@ -3807,6 +3807,57 @@ class GraphExtractorTest {
   }
 
   @Test
+  void javacChainedOperatorUsesOperandGapAsPosition() {
+    // javac: `a + b + c`（PLUS 节点自身即运算符，没有 OPERATION_REFERENCE token）。
+    // 位置只能从**操作数之间的空隙**推出：左操作数止于运算符前、右操作数始于运算符后。
+    //
+    // 回归：退回用表达式节点 range 时，三层 PLUS 起点列全等（都是 `a` 那列）→ id 碰撞塌成一个。
+    // 实测 okhttp OkHttpContributors.java:58
+    // `contributor.login + ": " + contributor.contributions` 的连加即此形态。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node m = node("METHOD", 2, def("pkg/A#m().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    // ((a + b) + c)：外层 [27,79)，内层 [27,51)
+    SyntaxTree.Node outer = node("PLUS", 4);
+    outer.range = new ScipRange(4, 27, 4, 79);
+    SyntaxTree.Node inner = node("PLUS", 4);
+    inner.range = new ScipRange(4, 27, 4, 51);
+    SyntaxTree.Node aRef = node("MEMBER_SELECT", 4);
+    aRef.range = new ScipRange(4, 27, 4, 44);
+    inner.children.add(aRef);
+    SyntaxTree.Node bLit = node("STRING_LITERAL", 4);
+    bLit.range = new ScipRange(4, 47, 4, 51);
+    inner.children.add(bLit);
+    outer.children.add(inner);
+    SyntaxTree.Node cRef = node("MEMBER_SELECT", 4);
+    cRef.range = new ScipRange(4, 54, 4, 79);
+    outer.children.add(cRef);
+    body.children.add(outer);
+    m.children.add(body);
+    cls.children.add(m);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#m().", info(SymbolInformation.Kind.Method, "m"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "test", symbols);
+    extractor.extractFile("Foo.java", cu);
+    extractor.emitRelationships();
+
+    List<String> opIds =
+        operatorNodes(sink).stream().map(o -> String.valueOf(o.get("_id"))).distinct().toList();
+    assertEquals(2, opIds.size(), "two `+` must stay two distinct nodes: " + opIds);
+    // 内层运算符落在空隙 [44,47) 首列 44；外层落在 [51,54) 首列 51。
+    List<Object> cols =
+        operatorNodes(sink).stream().map(o -> o.get("col")).distinct().sorted().toList();
+    assertEquals(java.util.List.of(44, 51), cols, "each `+` sits in its own operand gap");
+  }
+
+  @Test
   void operatorNodeIsNotMarkedReadSoFlowsInvariantHolds() {
     // 运算符节点是 FLOWS 的目标。若标 access=read，会撞上 flowsNeverTargetsAReadNode
     // 那条"数据流不得流向读取点"的不变量——故记作 operand（既非读也非写，是值的合成点）。
