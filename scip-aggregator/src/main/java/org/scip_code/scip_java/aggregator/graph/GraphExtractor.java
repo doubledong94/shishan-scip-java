@@ -1430,9 +1430,27 @@ public final class GraphExtractor {
    * firstValueRuntimeId 而取到第一个操作数（原 bug 形态）。故这里只做**纯函数式**判定。
    */
   private String operatorNodeId(String file, SyntaxTree.Node node) {
-    if (node == null || node.range == null || !isOperatorKind(node.kind)) return null;
+    if (node == null || !isOperatorKind(node.kind)) return null;
+    // **用运算符 token 自己的 range，不用表达式节点的 range**：左结合链 `a + b + c + d` 会嵌套成
+    // `((a+b)+c)+d`，三层 BINARY_EXPRESSION 的起点列全都是 `a` 所在的列，用表达式 range 会让
+    // 三个运算符 id 完全相同、合并成一个节点（实测 okhttp RunSurvey.kt:96 的 4 个 `+` 塌成 1 个，
+    // 入边 4 条全挤在同一个节点上）。token 的位置天然互不相同。
+    // javac 没有 OPERATION_REFERENCE（运算符即节点自身），退回用节点 range——javac 的
+    // BINARY 表达式起点同样是左操作数，故同样有碰撞风险，但 javac 用 "运算符节点" 的
+    // 语义需要另找位置，暂记此处：见下方 fallback。
+    SyntaxTree.Node opRef = operationReference(node);
+    ScipRange range = opRef != null && opRef.range != null ? opRef.range : node.range;
+    if (range == null) return null;
     if (operatorToken(node) == null) return null; // 认不出原文 → 不建节点，也就没有 id
-    return runtimeId(project, file, node.range, GraphModel.VALUE_KIND_OPERATOR);
+    return runtimeId(project, file, range, GraphModel.VALUE_KIND_OPERATOR);
+  }
+
+  /** 该运算符节点的 {@code OPERATION_REFERENCE} 子节点（Kotlin 形态），无则 null。 */
+  private static SyntaxTree.Node operationReference(SyntaxTree.Node node) {
+    for (SyntaxTree.Node child : node.children) {
+      if (child != null && "OPERATION_REFERENCE".equals(child.kind)) return child;
+    }
+    return null;
   }
 
   /**
@@ -1453,13 +1471,17 @@ public final class GraphExtractor {
     if (node == null || node.range == null || !isOperatorKind(node.kind)) return;
     String id = operatorNodeId(file, node);
     if (id == null) return; // 认不出运算符原文（如自定义中缀函数）→ 不建，宁少勿错
+    // 位置取运算符 token 自己的 range（与 operatorNodeId 一致），否则左结合链上多个运算符
+    // 会共享同一个 col，图上叠在一起、id 也对不上。
+    SyntaxTree.Node opRef = operationReference(node);
+    ScipRange r = opRef != null && opRef.range != null ? opRef.range : node.range;
     Map<String, Object> props = new LinkedHashMap<>();
     props.put("name", operatorToken(node));
     props.put("symbol", "");
     props.put("file", file);
-    props.put("line", rangeLine(node));
-    props.put("col", rangeCol(node));
-    props.put("colEnd", rangeColEnd(node));
+    props.put("line", r.startLine());
+    props.put("col", r.startCharacter());
+    props.put("colEnd", r.endCharacter());
     props.put("kind", GraphModel.VALUE_KIND_OPERATOR);
     // 既非读也非写，是值的合成点。不用 "read"：那会让 FLOWS 指向一个 read 节点，
     // 触发 flowsNeverTargetsAReadNode 那条"数据流不得流向读取点"的不变量。
@@ -1533,6 +1555,7 @@ public final class GraphExtractor {
       for (SyntaxTree.Node child : node.children) {
         if (child == null || child.kind == null) continue;
         if (child.kind.equals("WHITE_SPACE") || child.kind.equals("OPERATION_REFERENCE")) continue;
+        // 操作数可能被括号包着（`(a < b) || (c && d)`），穿透由 resultValueRuntimeId 内部完成。
         String src = resultValueRuntimeId(file, child);
         if (src != null && !src.equals(opId)) {
           writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, src, GraphModel.LABEL_VALUE, opId);
@@ -2069,10 +2092,13 @@ public final class GraphExtractor {
       }
       if (!transparent) return node;
     }
-    // 取第一个非运算符、非空白子节点作为内层表达式。
+    // 取第一个非分隔符子节点作为内层表达式。要跳过括号本身（LPAR/RPAR）——Kotlin 的
+    // PARENTHESIZED 是 [LPAR, 表达式, RPAR]，只看"非空白"会返回 LPAR，穿透等于没穿，
+    // 于是 `(a < b) || (c && d)` 的外层 `||` 取不到内层运算符节点，自己也收不到操作数。
     for (SyntaxTree.Node c : node.children) {
       if (c.kind == null || c.kind.isEmpty() || c.kind.equals("WHITE_SPACE")) continue;
       if (c.kind.equals("OPERATION_REFERENCE")) continue;
+      if (c.kind.equals("LPAR") || c.kind.equals("RPAR")) continue;
       return c;
     }
     return node;

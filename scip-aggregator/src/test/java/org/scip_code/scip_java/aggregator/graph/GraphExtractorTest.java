@@ -83,6 +83,22 @@ class GraphExtractorTest {
     return n;
   }
 
+  /**
+   * 运算符节点的 {@code OPERATION_REFERENCE} 子节点，位置取 token 自己在源码里的列。
+   *
+   * <p>运算符节点的 id/位置取自这个子节点的 range（见 GraphExtractor#operatorNodeId）——
+   * 左结合链 {@code a + b + c} 的三层 BINARY_EXPRESSION 起点列完全相同，只有 token 列不同。
+   * 故 fixture 必须给出真实 token 列，不能沿用 {@link #node} 那个恒为 0-10 的 range。
+   */
+  private static SyntaxTree.Node opRef(int line, int col, String token) {
+    SyntaxTree.Node ref = new SyntaxTree.Node("OPERATION_REFERENCE");
+    ref.range = new ScipRange(line, col, line, col + token.length());
+    SyntaxTree.Node tok = new SyntaxTree.Node(token);
+    tok.range = ref.range;
+    ref.children.add(tok);
+    return ref;
+  }
+
   private static SymbolInformation info(SymbolInformation.Kind kind, String displayName) {
     return SymbolInformation.newBuilder()
         .setSymbol("unused")
@@ -3229,9 +3245,7 @@ class GraphExtractorTest {
     SyntaxTree.Node body = node("BLOCK", 3);
     SyntaxTree.Node bin = node("BINARY_EXPRESSION", 4);
     bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
-    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
-    opRef.children.add(node("ANDAND", 4));
-    bin.children.add(opRef);
+    bin.children.add(opRef(4, 20, "ANDAND"));
     bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
     body.children.add(bin);
     fun.children.add(body);
@@ -3370,18 +3384,14 @@ class GraphExtractorTest {
     leftCall.children.add(argList);
     bin.children.add(leftCall);
     // 运算符
-    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
-    opRef.children.add(node("ANDAND", 4));
-    bin.children.add(opRef);
+    bin.children.add(opRef(4, 20, "ANDAND"));
     // 右操作数：requestBody != null
     SyntaxTree.Node cmp = node("BINARY_EXPRESSION", 4);
     cmp.range = new ScipRange(4, 74, 4, 93);
     SyntaxTree.OccurrenceData occRequestBody = ref("pkg/A#requestBody.", "IdentifierConstant", 4);
     occRequestBody.range = new ScipRange(4, 74, 4, 85);
     cmp.children.add(node("IDENTIFIER", 4, occRequestBody));
-    SyntaxTree.Node cmpOp = node("OPERATION_REFERENCE", 4);
-    cmpOp.children.add(node("EXCLEQ", 4));
-    cmp.children.add(cmpOp);
+    cmp.children.add(opRef(4, 60, "EXCLEQ"));
     cmp.children.add(node("NULL", 4));
     bin.children.add(cmp);
     body.children.add(bin);
@@ -3456,9 +3466,7 @@ class GraphExtractorTest {
     occA.range = new ScipRange(4, 13, 4, 14);
     aRef.children.add(node("IDENTIFIER", 4, occA));
     bin.children.add(aRef);
-    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
-    opRef.children.add(node("ANDAND", 4));
-    bin.children.add(opRef);
+    bin.children.add(opRef(4, 20, "ANDAND"));
     SyntaxTree.Node bRef = node("REFERENCE_EXPRESSION", 4);
     SyntaxTree.OccurrenceData occB = ref("pkg/A#b.", "IdentifierConstant", 4);
     occB.range = new ScipRange(4, 18, 4, 19);
@@ -3646,6 +3654,159 @@ class GraphExtractorTest {
   }
 
   @Test
+  void parenthesizedOperandsUnwrapToInnerOperatorNodes() {
+    // Kotlin: `(a < b) || (c && d)` —— 两个操作数都是 PARENTHESIZED。
+    // 回归：PARENTHESIZED 的子节点是 [LPAR, 表达式, RPAR]，unwrapValueTransparent 原先
+    // "取第一个非空白子节点"拿到的是 LPAR 本身（穿透等于没穿），于是外层 `||` 既取不到
+    // 内层运算符节点、自己也收不到任何操作数 —— 实测 okhttp Http1ExchangeCodec.kt:508
+    // 的 `if ((bytesRemainingInChunk < 0L) || (extensions.isNotEmpty() && …))`
+    // 里那个 `||` 是孤立节点（0 入边 0 NEXT）。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    SyntaxTree.Node outer = node("BINARY_EXPRESSION", 4);
+    outer.range = new ScipRange(4, 12, 4, 40);
+    // 左操作数：(a < b)
+    SyntaxTree.Node parenL = node("PARENTHESIZED", 4);
+    parenL.range = new ScipRange(4, 12, 4, 19);
+    parenL.children.add(node("LPAR", 4));
+    SyntaxTree.Node lt = node("BINARY_EXPRESSION", 4);
+    lt.range = new ScipRange(4, 13, 4, 18);
+    lt.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
+    lt.children.add(opRef(4, 15, "LT"));
+    lt.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
+    parenL.children.add(lt);
+    parenL.children.add(node("RPAR", 4));
+    outer.children.add(parenL);
+    // 运算符 ||
+    outer.children.add(opRef(4, 21, "OROR"));
+    // 右操作数：(c && d)
+    SyntaxTree.Node parenR = node("PARENTHESIZED", 4);
+    parenR.range = new ScipRange(4, 24, 4, 33);
+    parenR.children.add(node("LPAR", 4));
+    SyntaxTree.Node and = node("BINARY_EXPRESSION", 4);
+    and.range = new ScipRange(4, 25, 4, 32);
+    and.children.add(node("IDENTIFIER", 4, ref("pkg/A#c.", "IdentifierConstant", 4)));
+    and.children.add(opRef(4, 27, "ANDAND"));
+    and.children.add(node("IDENTIFIER", 4, ref("pkg/A#d.", "IdentifierConstant", 4)));
+    parenR.children.add(and);
+    parenR.children.add(node("RPAR", 4));
+    outer.children.add(parenR);
+    body.children.add(outer);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    for (String f : new String[] {"a.", "b.", "c.", "d."}) {
+      symbols.put("pkg/A#" + f, info(SymbolInformation.Kind.Field, f));
+    }
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    assertEquals(3, ops.size(), "three operator nodes (`<`, `&&`, `||`): " + ops);
+    java.util.function.Function<String, String> idOf =
+        name ->
+            String.valueOf(
+                ops.stream()
+                    .filter(o -> name.equals(o.get("name")))
+                    .map(o -> o.get("_id"))
+                    .findFirst()
+                    .orElseThrow());
+
+    String orId = idOf.apply("||");
+    String ltId = idOf.apply("<");
+    String andId = idOf.apply("&&");
+
+    // 外层 `||` 的两个操作数是内层**运算符节点**（穿透括号后取到的值）。
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, ltId, orId), "inner `<` flows into outer `||`");
+    assertTrue(hasEdge(sink, GraphModel.REL_FLOWS, andId, orId), "inner `&&` flows into outer `||`");
+    // 内层各自的操作数照常。
+    assertTrue(
+        !edgesOf(sink, GraphModel.REL_FLOWS).stream()
+            .filter(e -> orId.equals(e.get("_to")))
+            .findAny()
+            .isEmpty(),
+        "|| must have incoming FLOWS (was fully isolated before the fix)");
+  }
+
+  @Test
+  void leftAssociativeChainKeepsOneOperatorNodePerToken() {
+    // Kotlin: `val x = a + b + c + d` 解析成左结合的 ((a+b)+c)+d。
+    // 三层 BINARY_EXPRESSION 的 **起点列完全相同**（都是 `a` 所在列），只有各自的
+    // OPERATION_REFERENCE token 列不同。
+    //
+    // 回归：运算符节点 id 一度取自表达式节点的 range，于是三个 `+` 的 id 相同、塌成一个节点，
+    // 四条入边全挤在它身上 —— 实测 okhttp RunSurvey.kt:96 的
+    // `okhttp.enabled + chrome80.enabled + safari12Oslo.enabled + rest(clients)`
+    // 就是 4 个 `+` 并成 1 个。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+
+    // ((a + b) + c) + d —— 三层 BINARY_EXPRESSION 起点列都是 16
+    SyntaxTree.Node outer = node("BINARY_EXPRESSION", 4);
+    outer.range = new ScipRange(4, 16, 4, 87);
+    SyntaxTree.Node mid = node("BINARY_EXPRESSION", 4);
+    mid.range = new ScipRange(4, 16, 4, 71);
+    SyntaxTree.Node inner = node("BINARY_EXPRESSION", 4);
+    inner.range = new ScipRange(4, 16, 4, 49);
+
+    inner.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
+    inner.children.add(opRef(4, 31, "PLUS"));
+    inner.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
+    mid.children.add(inner);
+    mid.children.add(opRef(4, 50, "PLUS"));
+    mid.children.add(node("IDENTIFIER", 4, ref("pkg/A#c.", "IdentifierConstant", 4)));
+    outer.children.add(mid);
+    outer.children.add(opRef(4, 72, "PLUS"));
+    outer.children.add(node("IDENTIFIER", 4, ref("pkg/A#d.", "IdentifierConstant", 4)));
+    body.children.add(outer);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    for (String f : new String[] {"a.", "b.", "c.", "d."}) {
+      symbols.put("pkg/A#" + f, info(SymbolInformation.Kind.Field, f));
+    }
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    // MemorySink 每次 addNode 都追加一行（真实写库是 MERGE 去重），故按 id 去重后再断言。
+    List<String> opIds =
+        operatorNodes(sink).stream().map(o -> String.valueOf(o.get("_id"))).distinct().toList();
+    assertEquals(3, opIds.size(), "three `+` tokens must stay three distinct nodes: " + opIds);
+    // 三个节点位置互不相同（否则图上叠在一起）。
+    long distinctCols =
+        operatorNodes(sink).stream().map(o -> o.get("col")).distinct().count();
+    assertEquals(3, distinctCols, "each `+` node keeps its own column: " + operatorNodes(sink));
+    // 每个 `+` 都至少有一条入边（塌成一个节点时会有节点全无入边）。
+    for (String id : opIds) {
+      assertFalse(
+          edgesOf(sink, GraphModel.REL_FLOWS).stream()
+              .filter(e -> id.equals(e.get("_to")))
+              .toList()
+              .isEmpty(),
+          "every `+` node needs incoming FLOWS: " + id);
+    }
+  }
+
+  @Test
   void operatorNodeIsNotMarkedReadSoFlowsInvariantHolds() {
     // 运算符节点是 FLOWS 的目标。若标 access=read，会撞上 flowsNeverTargetsAReadNode
     // 那条"数据流不得流向读取点"的不变量——故记作 operand（既非读也非写，是值的合成点）。
@@ -3655,9 +3816,7 @@ class GraphExtractorTest {
     SyntaxTree.Node body = node("BLOCK", 3);
     SyntaxTree.Node bin = node("BINARY_EXPRESSION", 4);
     bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#a.", "IdentifierConstant", 4)));
-    SyntaxTree.Node opRef = node("OPERATION_REFERENCE", 4);
-    opRef.children.add(node("ANDAND", 4));
-    bin.children.add(opRef);
+    bin.children.add(opRef(4, 20, "ANDAND"));
     bin.children.add(node("IDENTIFIER", 4, ref("pkg/A#b.", "IdentifierConstant", 4)));
     body.children.add(bin);
     fun.children.add(body);
