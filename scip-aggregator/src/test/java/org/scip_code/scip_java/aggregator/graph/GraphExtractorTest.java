@@ -4113,6 +4113,63 @@ class GraphExtractorTest {
   }
 
   @Test
+  void kotlinCallChainReceiverIsTheChainRootNotThePreviousResult() {
+    // Kotlin 链式调用被拆成逐层嵌套的成员访问，每层各带一个调用：
+    //   builder.request(request).handshake()
+    // 展开成（外层在左）：
+    //   DQO[ REFERENCE_EXPRESSION(builder), DOT, CALL(request)  ]            ← 链根
+    //   DQO[ DQO(上面那个),                 DOT, CALL(handshake) ]           ← 本调用
+    // 取"直接父的第一个孩子"会拿到**上一层调用的结果**，其子树里恰好只有实参名 request，
+    // 于是 request 被当成 handshake 的接收者，凭空长出一条 REF。
+    SyntaxTree.Node innerDot = node("DOT_QUALIFIED_EXPRESSION", 9);
+    innerDot.children.add(node("IDENTIFIER", 9, ref("local 1", "IdentifierLocal", 9)));
+    innerDot.children.add(node("DOT", 9));
+    SyntaxTree.Node requestCall = node("CALL_EXPRESSION", 9);
+    requestCall.children.add(node("REFERENCE_EXPRESSION", 9,
+        ref("pkg/Builder#request().", "IdentifierFunction", 9)));
+    SyntaxTree.Node requestArgList = node("VALUE_ARGUMENT_LIST", 9);
+    SyntaxTree.Node requestArg = node("VALUE_ARGUMENT", 9);
+    requestArg.children.add(node("IDENTIFIER", 9, ref("local 2", "IdentifierLocal", 9)));
+    requestArgList.children.add(requestArg);
+    requestCall.children.add(requestArgList);
+    innerDot.children.add(requestCall);
+
+    SyntaxTree.Node outerDot = node("DOT_QUALIFIED_EXPRESSION", 10);
+    outerDot.children.add(innerDot);
+    outerDot.children.add(node("DOT", 10));
+    SyntaxTree.Node handshakeCall = node("CALL_EXPRESSION", 10);
+    handshakeCall.children.add(node("REFERENCE_EXPRESSION", 10,
+        ref("pkg/Builder#handshake().", "IdentifierFunction", 10)));
+    outerDot.children.add(handshakeCall);
+
+    SyntaxTree.Node cu = kotlinFileWithBody(outerDot);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/Builder#request().", info(SymbolInformation.Kind.Method, "request"));
+    symbols.put("pkg/Builder#handshake().", info(SymbolInformation.Kind.Method, "handshake"));
+    symbols.put("local 1", info(SymbolInformation.Kind.Variable, "builder"));
+    symbols.put("local 2", info(SymbolInformation.Kind.Variable, "request"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> refs = new ArrayList<>();
+    for (Map<String, Object> e : sink.edges) {
+      if (GraphModel.REL_REF.equals(e.get("_type")) && e.get("_to").toString().endsWith("10:0")) {
+        refs.add(e);
+      }
+    }
+    assertEquals(1, refs.size(), "handshake() 只该有一个接收者，实际: " + refs);
+    assertTrue(
+        refs.get(0).get("_from").toString().contains("9:0:LOCAL_VAR"),
+        "接收者应是链根的 builder(local 1)，不是实参 request(local 2)：" + refs.get(0));
+  }
+
+  @Test
   void kotlinCallWithoutMemberSelectHasNoReceiver() {
     // 裸调用 `baz()`（无接收者）：调用没有父成员访问，不应凭空造出接收者 REF。
     SyntaxTree.Node call = node("CALL_EXPRESSION", 6);

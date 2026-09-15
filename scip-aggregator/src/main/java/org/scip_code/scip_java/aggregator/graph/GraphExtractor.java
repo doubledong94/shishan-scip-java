@@ -2475,9 +2475,17 @@ public final class GraphExtractor {
         return child;
       }
     }
-    // Kotlin：父节点的第一个孩子，且本调用必须是该成员访问链的最后一个操作数。
+    // Kotlin：接收者在链根上，不是直接父节点的第一个孩子。
     if (parent != null && isMemberSelectKind(parent.kind) && isLastOperand(parent, node)) {
-      SyntaxTree.Node base = firstOperand(parent);
+      // 链式调用被拆成**逐层嵌套**的成员访问，每层各带一个调用：
+      //   DQO[ REFERENCE_EXPRESSION(responseBuilder), DOT, CALL(request) ]      ← 链根
+      //   DQO[ DQO(上一层),                           DOT, CALL(handshake) ]    ← 本调用的父
+      //   DQO[ DQO(上一层),                           DOT, CALL(sentRequestAtMillis) ]
+      // 若取直接父的第一个孩子，拿到的是**上一层调用的结果**（那个 DQO 子树里可能只有实参名），
+      // 于是 `responseBuilder.request(request).handshake(...)` 里 `request` 这个实参会被当成
+      // 后续每个调用的接收者，凭空长出 N 条 REF。必须爬到链根再取（与 handleMemberSelect
+      // 的 rootBase 同一套语义）。
+      SyntaxTree.Node base = rootBase(parent);
       return base == node ? null : base;
     }
     return null;
