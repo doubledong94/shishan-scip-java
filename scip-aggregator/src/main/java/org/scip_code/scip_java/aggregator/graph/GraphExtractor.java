@@ -1930,24 +1930,34 @@ public final class GraphExtractor {
 
   /** Nesting direction: the base object REF the field/member value it accesses. */
   private void handleMemberSelect(String file, SyntaxTree.Node node) {
-    SyntaxTree.Node base = rootBase(node);
+    // 基取**直接操作数**的值，不拍平到链根：`a.b().c()` 在 AST 里是逐层嵌套的成员访问，
+    // 每层只有一个基。拍平会让每层都把边画到链根 `a` 上，`a` 的出度就随链长增长
+    // （实测 okhttp 出度最大 25）。旧项目 RuntimeVisitor#visitExpressionReference 里
+    // `resolvingItem->referencedBy = referencedBy` 是**单个指针**，一个表达式节点只有一个
+    // 父表达式 —— 故 REF 的入度、出度都恒为 1（见 Relation.h 的 ResolvingItem）。
+    SyntaxTree.Node base = firstOperand(node);
+    SyntaxTree.Node memberNode = memberOperand(node);
+    if (base == null || memberNode == null) return;
+    // 成员是**调用**时由 enterInvocation 发 REF（目标为 CalledMethod），此处不重复发，
+    // 否则该调用点会有两条入边（一条来自本方法、一条来自 enterInvocation）。
+    if (isInvocationKind(memberNode.kind)) return;
+    // 基取"表达式的值"（单一），不 collectValueIds —— 后者会下钻整棵子树把所有值引用
+    // 都收进来，`f(a.b)` 里会连实参 a 一起收。
+    String baseId = resultValueRuntimeId(file, base);
+    if (baseId == null) return;
     SyntaxTree.OccurrenceData member = memberValueReference(node);
-    if (base == null || member == null) return;
+    if (member == null) return;
     String kind = valueKindFor(member.syntaxKind);
     if (kind == null) return;
     String memberId = runtimeId(project, file, member.range, kind);
-    List<String> baseIds = new ArrayList<>();
-    collectValueIds(file, base, baseIds);
+    if (baseId.equals(memberId)) return;
     // reversedRef: a member WRITE (assignment target) flows member → base instead of base → member,
     // mirroring the old viewer's markUnreadReturn / setReversedRefRecur.
     boolean memberIsWrite = writeRuntimeIds.contains(memberId);
-    for (String b : baseIds) {
-      if (b.equals(memberId)) continue;
-      if (memberIsWrite) {
-        writer.addEdge(GraphModel.REL_REF, GraphModel.LABEL_VALUE, memberId, GraphModel.LABEL_VALUE, b);
-      } else {
-        writer.addEdge(GraphModel.REL_REF, GraphModel.LABEL_VALUE, b, GraphModel.LABEL_VALUE, memberId);
-      }
+    if (memberIsWrite) {
+      writer.addEdge(GraphModel.REL_REF, GraphModel.LABEL_VALUE, memberId, GraphModel.LABEL_VALUE, baseId);
+    } else {
+      writer.addEdge(GraphModel.REL_REF, GraphModel.LABEL_VALUE, baseId, GraphModel.LABEL_VALUE, memberId);
     }
   }
 
@@ -1977,18 +1987,6 @@ public final class GraphExtractor {
       }
     }
     return out;
-  }
-
-  /** The root object of a member-access chain ({@code a.b.c} → {@code a}). */
-  private static SyntaxTree.Node rootBase(SyntaxTree.Node memberSelect) {
-    SyntaxTree.Node cur = memberSelect;
-    while (isMemberSelectKind(cur.kind)) {
-      SyntaxTree.Node base = firstOperand(cur);
-      if (base == null) return null;
-      if (!isMemberSelectKind(base.kind)) return base;
-      cur = base;
-    }
-    return cur;
   }
 
   /** The member (field/method name) operand of a member access — its last non-separator child. */
@@ -2426,11 +2424,18 @@ public final class GraphExtractor {
     }
   }
 
+  /**
+   * 接收者的值（单一）。用 {@link #resultValueRuntimeId} 而非 {@link #collectValueIds}：
+   * 后者下钻整棵子树收集**所有**值引用，链式调用的基是嵌套多个 DQO 的大子树，
+   * 会把 responseBuilder、request、exchange、connection 等一路全收进来，
+   * 一个调用点凭空多出入度（实测入度最大 30）。
+   */
   private List<String> receiverValueIds(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
     List<String> out = new ArrayList<>();
     SyntaxTree.Node receiver = receiverSubtree(node, parent);
     if (receiver == null) return out;
-    collectValueIds(file, receiver, out);
+    String id = resultValueRuntimeId(file, receiver);
+    if (id != null) out.add(id);
     return out;
   }
 
@@ -2475,17 +2480,14 @@ public final class GraphExtractor {
         return child;
       }
     }
-    // Kotlin：接收者在链根上，不是直接父节点的第一个孩子。
+    // Kotlin：接收者是父成员访问的**第一个操作数**。链式调用被拆成逐层嵌套的成员访问：
+    //   DQO[ REFERENCE_EXPRESSION(responseBuilder), DOT, CALL(request) ]      ← 链根，基 = responseBuilder
+    //   DQO[ DQO(上一层),                           DOT, CALL(handshake) ]    ← 基 = 上一层这个 DQO
+    // 基直接取（不拍平到链根）——上一层 DQO 的**值**由 resultValueRuntimeId 求，正是
+    // `.request(request)` 的 CALLED_RETURN 槽，于是链自然串成
+    // responseBuilder → request → handshake → sentRequestAtMillis → …，每跳入/出度各为 1。
     if (parent != null && isMemberSelectKind(parent.kind) && isLastOperand(parent, node)) {
-      // 链式调用被拆成**逐层嵌套**的成员访问，每层各带一个调用：
-      //   DQO[ REFERENCE_EXPRESSION(responseBuilder), DOT, CALL(request) ]      ← 链根
-      //   DQO[ DQO(上一层),                           DOT, CALL(handshake) ]    ← 本调用的父
-      //   DQO[ DQO(上一层),                           DOT, CALL(sentRequestAtMillis) ]
-      // 若取直接父的第一个孩子，拿到的是**上一层调用的结果**（那个 DQO 子树里可能只有实参名），
-      // 于是 `responseBuilder.request(request).handshake(...)` 里 `request` 这个实参会被当成
-      // 后续每个调用的接收者，凭空长出 N 条 REF。必须爬到链根再取（与 handleMemberSelect
-      // 的 rootBase 同一套语义）。
-      SyntaxTree.Node base = rootBase(parent);
+      SyntaxTree.Node base = firstOperand(parent);
       return base == node ? null : base;
     }
     return null;

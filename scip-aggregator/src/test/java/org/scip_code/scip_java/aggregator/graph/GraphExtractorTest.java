@@ -99,6 +99,28 @@ class GraphExtractorTest {
     return ref;
   }
 
+  /**
+   * 指定列的节点：{@link #node} 的 range 恒为 {@code line:0-line:10}，同一行的多个标识符会
+   * 塌成同一个 runtimeId（{@code 行:列}），断言就分不出"是哪个"。需要区分同一行的多个值时用这个。
+   */
+  private static SyntaxTree.Node nodeAt(String kind, int line, int col, int endCol,
+      SyntaxTree.OccurrenceData... occs) {
+    SyntaxTree.Node n = new SyntaxTree.Node(kind);
+    n.range = new ScipRange(line, col, line, endCol);
+    for (SyntaxTree.OccurrenceData occ : occs) n.occurrences.add(occ);
+    return n;
+  }
+
+  /** 指定列的引用 occurrence（配合 {@link #nodeAt}）。 */
+  private static SyntaxTree.OccurrenceData refAt(String symbol, String syntaxKind, int line, int col, int endCol) {
+    SyntaxTree.OccurrenceData occ = new SyntaxTree.OccurrenceData();
+    occ.symbol = symbol;
+    occ.role = 0;
+    occ.syntaxKind = syntaxKind;
+    occ.range = new ScipRange(line, col, line, endCol);
+    return occ;
+  }
+
   private static SymbolInformation info(SymbolInformation.Kind kind, String displayName) {
     return SymbolInformation.newBuilder()
         .setSymbol("unused")
@@ -4113,23 +4135,27 @@ class GraphExtractorTest {
   }
 
   @Test
-  void kotlinCallChainReceiverIsTheChainRootNotThePreviousResult() {
+  void kotlinCallChainLinksEachCallToThePreviousResult() {
     // Kotlin 链式调用被拆成逐层嵌套的成员访问，每层各带一个调用：
     //   builder.request(request).handshake()
     // 展开成（外层在左）：
     //   DQO[ REFERENCE_EXPRESSION(builder), DOT, CALL(request)  ]            ← 链根
     //   DQO[ DQO(上面那个),                 DOT, CALL(handshake) ]           ← 本调用
-    // 取"直接父的第一个孩子"会拿到**上一层调用的结果**，其子树里恰好只有实参名 request，
-    // 于是 request 被当成 handshake 的接收者，凭空长出一条 REF。
+    // 每个表达式节点只有一个父表达式（旧项目 ResolvingItem.referencedBy 是单个指针），
+    // 故 handshake 的接收者是**上一层调用的值**（它的 CALLED_RETURN 槽），
+    // 既不拍平到链根的 builder，更不能落到实参 request 上。
     SyntaxTree.Node innerDot = node("DOT_QUALIFIED_EXPRESSION", 9);
-    innerDot.children.add(node("IDENTIFIER", 9, ref("local 1", "IdentifierLocal", 9)));
+    // 列必须区分：builder 在 0 列、实参 request 在 21 列，否则两者 runtimeId 塌成同一个。
+    innerDot.children.add(
+        nodeAt("IDENTIFIER", 9, 0, 7, refAt("local 1", "IdentifierLocal", 9, 0, 7)));
     innerDot.children.add(node("DOT", 9));
     SyntaxTree.Node requestCall = node("CALL_EXPRESSION", 9);
     requestCall.children.add(node("REFERENCE_EXPRESSION", 9,
         ref("pkg/Builder#request().", "IdentifierFunction", 9)));
     SyntaxTree.Node requestArgList = node("VALUE_ARGUMENT_LIST", 9);
     SyntaxTree.Node requestArg = node("VALUE_ARGUMENT", 9);
-    requestArg.children.add(node("IDENTIFIER", 9, ref("local 2", "IdentifierLocal", 9)));
+    requestArg.children.add(
+        nodeAt("IDENTIFIER", 9, 21, 28, refAt("local 2", "IdentifierLocal", 9, 21, 28)));
     requestArgList.children.add(requestArg);
     requestCall.children.add(requestArgList);
     innerDot.children.add(requestCall);
@@ -4163,10 +4189,108 @@ class GraphExtractorTest {
         refs.add(e);
       }
     }
+    // 入度必须恰好 1，且来源是上一跳调用的返回值槽（9:0:CALLED_RETURN），不是实参 request。
     assertEquals(1, refs.size(), "handshake() 只该有一个接收者，实际: " + refs);
+    assertEquals(
+        "kotest::Foo.kt#9:0:CALLED_RETURN",
+        refs.get(0).get("_from"),
+        "接收者应是上一跳调用的结果，不是实参 request: " + refs.get(0));
+    // 实参 request（9:21）不该成为任何调用的接收者。
+    for (Map<String, Object> e : sink.edges) {
+      if (GraphModel.REL_REF.equals(e.get("_type"))) {
+        assertFalse(
+            e.get("_from").toString().endsWith("9:21:LOCAL_VAR"),
+            "实参 request 不该有 REF 出边: " + e);
+      }
+    }
+  }
+
+  @Test
+  void refDegreeIsAtMostOneInAndOut() {
+    // REF 是"表达式结构"关系：每个表达式节点只有一个父表达式、一个成员
+    //（旧项目 Relation.h 的 ResolvingItem.referencedBy 是单个指针，不是列表），
+    // 故任一端点的入度、出度都不得超过 1。
+    // 两条链：a.b.c（纯成员访问）与 x.f().g()（调用链）。
+    SyntaxTree.Node stmt1 = node("DOT_QUALIFIED_EXPRESSION", 6);
+    SyntaxTree.Node mid = node("DOT_QUALIFIED_EXPRESSION", 6);
+    mid.children.add(nodeAt("IDENTIFIER", 6, 0, 1, refAt("local 1", "IdentifierLocal", 6, 0, 1)));
+    mid.children.add(node("DOT", 6));
+    mid.children.add(nodeAt("IDENTIFIER", 6, 2, 3, refAt("pkg/A#b.", "IdentifierConstant", 6, 2, 3)));
+    stmt1.children.add(mid);
+    stmt1.children.add(node("DOT", 6));
+    stmt1.children.add(nodeAt("IDENTIFIER", 6, 4, 5, refAt("pkg/A#c.", "IdentifierConstant", 6, 4, 5)));
+
+    SyntaxTree.Node stmt2 = node("DOT_QUALIFIED_EXPRESSION", 7);
+    SyntaxTree.Node callDot = node("DOT_QUALIFIED_EXPRESSION", 7);
+    callDot.children.add(nodeAt("IDENTIFIER", 7, 0, 1, refAt("local 6", "IdentifierLocal", 7, 0, 1)));
+    callDot.children.add(node("DOT", 7));
+    SyntaxTree.Node fCall = nodeAt("CALL_EXPRESSION", 7, 2, 5,
+        refAt("pkg/A#f().", "IdentifierFunction", 7, 2, 3));
+    callDot.children.add(fCall);
+    stmt2.children.add(callDot);
+    stmt2.children.add(node("DOT", 7));
+    // g 的列必须与 f 不同：runtimeId 是 行:列，同列会塌成同一个节点、入度看着变 2。
+    SyntaxTree.Node gCall = nodeAt("CALL_EXPRESSION", 7, 6, 9,
+        refAt("pkg/A#g().", "IdentifierFunction", 7, 6, 7));
+    stmt2.children.add(gCall);
+
+    SyntaxTree.Node body = node("BLOCK", 5);
+    body.children.add(stmt1);
+    body.children.add(stmt2);
+    SyntaxTree.Node cls = node("CLASS", 0);
+    cls.children.add(node("IDENTIFIER", 1, def("pkg/A#", "IdentifierType", 1)));
+    SyntaxTree.Node fun = node("FUN", 2);
+    fun.children.add(node("IDENTIFIER", 3, def("pkg/A#m().", "IdentifierFunctionDefinition", 3)));
+    fun.children.add(body);
+    cls.children.add(fun);
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#m().", info(SymbolInformation.Kind.Method, "m"));
+    symbols.put("pkg/A#b.", info(SymbolInformation.Kind.Field, "b"));
+    symbols.put("pkg/A#c.", info(SymbolInformation.Kind.Field, "c"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#g().", info(SymbolInformation.Kind.Method, "g"));
+    symbols.put("local 1", info(SymbolInformation.Kind.Variable, "a"));
+    symbols.put("local 6", info(SymbolInformation.Kind.Variable, "x"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    Map<String, Integer> outDeg = new LinkedHashMap<>();
+    Map<String, Integer> inDeg = new LinkedHashMap<>();
+    List<Map<String, Object>> refs = new ArrayList<>();
+    for (Map<String, Object> e : sink.edges) {
+      if (!GraphModel.REL_REF.equals(e.get("_type"))) continue;
+      refs.add(e);
+      outDeg.merge((String) e.get("_from"), 1, Integer::sum);
+      inDeg.merge((String) e.get("_to"), 1, Integer::sum);
+    }
+    assertFalse(refs.isEmpty(), "本条 fixture 应当产出 REF 边");
+    for (Map.Entry<String, Integer> en : outDeg.entrySet()) {
+      assertTrue(en.getValue() <= 1, "出度 > 1: " + en.getKey() + " = " + en.getValue());
+    }
+    for (Map.Entry<String, Integer> en : inDeg.entrySet()) {
+      assertTrue(en.getValue() <= 1, "入度 > 1: " + en.getKey() + " = " + en.getValue());
+    }
+    // 链要串起来：a→b→c，x→f→g（各自 CALLED_RETURN 作中间值）。
     assertTrue(
-        refs.get(0).get("_from").toString().contains("9:0:LOCAL_VAR"),
-        "接收者应是链根的 builder(local 1)，不是实参 request(local 2)：" + refs.get(0));
+        hasEdge(sink, GraphModel.REL_REF, "kotest::Foo.kt#6:0:LOCAL_VAR", "kotest::Foo.kt#6:2:FIELD"),
+        "a → b");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_REF, "kotest::Foo.kt#6:2:FIELD", "kotest::Foo.kt#6:4:FIELD"),
+        "b → c");
+    // 调用的接收者边指向 CalledMethod 节点（id 无 kind 后缀）；它再以 CALLED_RETURN 槽作下一跳的基。
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_REF, "kotest::Foo.kt#7:0:LOCAL_VAR", "kotest::Foo.kt#7:2"),
+        "x → f()");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_REF, "kotest::Foo.kt#7:2:CALLED_RETURN", "kotest::Foo.kt#7:6"),
+        "f() → g()");
   }
 
   @Test
