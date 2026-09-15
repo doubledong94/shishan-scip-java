@@ -4072,4 +4072,83 @@ class GraphExtractorTest {
       assertFalse("read".equals(op.get("access")), "operator node must not be marked read");
     }
   }
+
+  @Test
+  void kotlinCallReceiverComesFromEnclosingMemberSelect() {
+    // Kotlin: `response.body()` 里接收者在调用**外面**——父 DOT_QUALIFIED_EXPRESSION 的第一个孩子；
+    // 调用节点自己的 REFERENCE_EXPRESSION 是被调名（body），不是接收者。
+    //   DOT_QUALIFIED_EXPRESSION
+    //     ├─ REFERENCE_EXPRESSION (response)  ← 接收者
+    //     ├─ DOT
+    //     └─ CALL_EXPRESSION (body())         ← 本调用
+    SyntaxTree.Node dot = node("DOT_QUALIFIED_EXPRESSION", 6);
+    dot.children.add(node("IDENTIFIER", 6, ref("local 1", "IdentifierLocal", 6)));
+    dot.children.add(node("DOT", 6));
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 6);
+    call.children.add(node("REFERENCE_EXPRESSION", 6,
+        ref("pkg/Response#body().", "IdentifierFunction", 6)));
+    dot.children.add(call);
+
+    SyntaxTree.Node cu = kotlinFileWithBody(dot);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/Response#body().", info(SymbolInformation.Kind.Method, "body"));
+    symbols.put("local 1", info(SymbolInformation.Kind.Variable, "response"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> calls = nodesOf(sink, GraphModel.LABEL_CALLED_METHOD);
+    assertEquals(1, calls.size(), "one kotlin call site");
+    String callId = (String) calls.get(0).get("_id");
+    // 接收者 response 的运行时节点 → REF → 调用点。修前这条边一条都发不出（Kotlin 侧恒无 REF）。
+    String receiverId = "kotest::Foo.kt#6:0:LOCAL_VAR";
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_REF, receiverId, callId),
+        "kotlin receiver REFs the call site");
+  }
+
+  @Test
+  void kotlinCallWithoutMemberSelectHasNoReceiver() {
+    // 裸调用 `baz()`（无接收者）：调用没有父成员访问，不应凭空造出接收者 REF。
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 6);
+    call.children.add(node("REFERENCE_EXPRESSION", 6,
+        ref("pkg/Foo#baz().", "IdentifierFunction", 6)));
+
+    SyntaxTree.Node cu = kotlinFileWithBody(call);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/Foo#baz().", info(SymbolInformation.Kind.Method, "baz"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    assertEquals(
+        0,
+        sink.edges.stream().filter(e -> GraphModel.REL_REF.equals(e.get("_type"))).count(),
+        "bare call has no receiver, so no REF into the call site");
+  }
+
+  /** Kotlin 骨架：class A { fun f() { <body 内容> } }，把 body 里的节点挂进去。 */
+  private static SyntaxTree.Node kotlinFileWithBody(SyntaxTree.Node bodyChild) {
+    SyntaxTree.Node cls = node("CLASS", 0);
+    cls.children.add(node("IDENTIFIER", 1, def("pkg/A#", "IdentifierType", 1)));
+    SyntaxTree.Node fun = node("FUN", 2);
+    fun.children.add(node("IDENTIFIER", 3, def("pkg/A#f().", "IdentifierFunctionDefinition", 3)));
+    SyntaxTree.Node body = node("BLOCK", 5);
+    body.children.add(bodyChild);
+    fun.children.add(body);
+    cls.children.add(fun);
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    cu.children.add(cls);
+    return cu;
+  }
 }

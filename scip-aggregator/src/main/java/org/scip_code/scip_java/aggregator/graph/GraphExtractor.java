@@ -2421,14 +2421,14 @@ public final class GraphExtractor {
     }
 
     // REF: the receiver expression's value references the call (nesting direction).
-    for (String receiverId : receiverValueIds(file, node)) {
+    for (String receiverId : receiverValueIds(file, node, parent)) {
       writer.addEdge(GraphModel.REL_REF, GraphModel.LABEL_VALUE, receiverId, GraphModel.LABEL_CALLED_METHOD, id);
     }
   }
 
-  private List<String> receiverValueIds(String file, SyntaxTree.Node node) {
+  private List<String> receiverValueIds(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
     List<String> out = new ArrayList<>();
-    SyntaxTree.Node receiver = receiverSubtree(node);
+    SyntaxTree.Node receiver = receiverSubtree(node, parent);
     if (receiver == null) return out;
     collectValueIds(file, receiver, out);
     return out;
@@ -2448,14 +2448,51 @@ public final class GraphExtractor {
     }
   }
 
-  /** The receiver chain child of an invocation (the object expression being called on), or null. */
-  private static SyntaxTree.Node receiverSubtree(SyntaxTree.Node node) {
+  /**
+   * 调用的接收者子树（调用所作用在的那个对象），取不到返回 null。两种前端形态不同：
+   *
+   * <ul>
+   *   <li><b>javac</b>：接收者在调用节点<b>内部</b>——{@code METHOD_INVOCATION} 的第一个
+   *       {@code MEMBER_SELECT} 子节点（{@code MEMBER_SELECT{client, newCall}}）。
+   *   <li><b>Kotlin</b>：接收者在<b>外面</b>——{@code CALL_EXPRESSION} 的兄弟。被调名是调用节点
+   *       自己的 {@code REFERENCE_EXPRESSION} 子节点，而接收者是父节点
+   *       {@code DOT_QUALIFIED_EXPRESSION} 的第一个孩子，中间隔着 {@code DOT}/{@code SAFE_ACCESS}：
+   *       <pre>
+   *       DOT_QUALIFIED_EXPRESSION
+   *         ├─ REFERENCE_EXPRESSION (response)   ← 接收者
+   *         ├─ DOT
+   *         └─ CALL_EXPRESSION (newBuilder())    ← 本调用
+   *       </pre>
+   * </ul>
+   *
+   * <p>只认第一种会让 Kotlin 侧恒取不到接收者，{@code (:Value)-[:REF]->(:CalledMethod)} 在 Kotlin
+   * 上一条都发不出（实测：Java 585 条 / Kotlin 0 条，而 Kotlin 占全部 CalledMethod 的 98.6%），
+   * {@code nesting} 这个搜索在这类文件上恒为空。
+   */
+  private static SyntaxTree.Node receiverSubtree(SyntaxTree.Node node, SyntaxTree.Node parent) {
     for (SyntaxTree.Node child : node.children) {
       if (isMemberSelectKind(child.kind)) {
         return child;
       }
     }
+    // Kotlin：父节点的第一个孩子，且本调用必须是该成员访问链的最后一个操作数。
+    if (parent != null && isMemberSelectKind(parent.kind) && isLastOperand(parent, node)) {
+      SyntaxTree.Node base = firstOperand(parent);
+      return base == node ? null : base;
+    }
     return null;
+  }
+
+  /** {@code node} 是否是 {@code memberSelect} 的最后一个操作数（即成员名一侧，而非接收者一侧）。 */
+  private static boolean isLastOperand(SyntaxTree.Node memberSelect, SyntaxTree.Node node) {
+    for (int i = memberSelect.children.size() - 1; i >= 0; i--) {
+      SyntaxTree.Node k = memberSelect.children.get(i);
+      if (k.kind.equals("WHITE_SPACE") || k.kind.equals("DOT") || k.kind.equals("SAFE_ACCESS")) {
+        continue; // 与 memberOperand 同一套分隔符
+      }
+      return k == node;
+    }
+    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -2844,7 +2881,9 @@ public final class GraphExtractor {
   private static List<SyntaxTree.Node> argumentNodes(SyntaxTree.Node node) {
     List<SyntaxTree.Node> out = new ArrayList<>();
     String calleeSymbol = invocationSymbol(node);
-    SyntaxTree.Node receiver = receiverSubtree(node);
+    // 只关心"接收者是否是本节点的子节点"（Kotlin 形态接收者在父节点上，本来就不在 children 里
+    // 也不会被误收），故不需要 parent。
+    SyntaxTree.Node receiver = receiverSubtree(node, null);
     boolean hasArgList = false;
     for (SyntaxTree.Node child : node.children) {
       if (child.kind.equals("VALUE_ARGUMENT_LIST")) { hasArgList = true; break; }
