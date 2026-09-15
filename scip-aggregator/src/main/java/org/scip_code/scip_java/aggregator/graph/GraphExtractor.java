@@ -967,9 +967,9 @@ public final class GraphExtractor {
         for (SyntaxTree.Node g : guards) walk(file, g, entry, entry.children.indexOf(g));
         appendChainEvent(file, condId, GraphModel.LABEL_CONDITION, rangeLine(guard));
         for (SyntaxTree.Node g : guards) {
-          List<String> vids = new ArrayList<>();
-          collectValueIds(file, g, vids);
-          for (String vid : vids) {
+          // 守卫取"整个表达式的值"（见 guardValueIds）：`a && b ->` 应连到 [&&] 运算符节点，
+          // 而不是退回两个操作数各自连一条。
+          for (String vid : guardValueIds(file, g)) {
             writer.addEdge(GraphModel.REL_CONTROLS, GraphModel.LABEL_VALUE, vid, GraphModel.LABEL_CONDITION, condId);
           }
         }
@@ -1095,9 +1095,8 @@ public final class GraphExtractor {
         for (SyntaxTree.Node l : labels) walk(file, l, c, c.children.indexOf(l));
         appendChainEvent(file, condId, GraphModel.LABEL_CONDITION, rangeLine(anchor));
         for (SyntaxTree.Node l : labels) {
-          List<String> vids = new ArrayList<>();
-          collectValueIds(file, l, vids);
-          for (String vid : vids) {
+          // 同 handleWhen：守卫取整个表达式的值，不退回逐个叶子引用（见 guardValueIds）。
+          for (String vid : guardValueIds(file, l)) {
             writer.addEdge(GraphModel.REL_CONTROLS, GraphModel.LABEL_VALUE, vid,
                 GraphModel.LABEL_CONDITION, condId);
           }
@@ -2098,8 +2097,9 @@ public final class GraphExtractor {
   /**
    * 若该节点是**不改变值的透明包装**，返回其内层表达式；否则原样返回。
    *
-   * <p>覆盖：Kotlin 的 {@code x!!}（POSTFIX_EXPRESSION + EXCLEXCL）、{@code (x)}（PARENTHESIZED）。
-   * 这些包装只是语法标记，表达式的值就是内层的值。
+   * <p>覆盖：Kotlin 的 {@code x!!}（POSTFIX_EXPRESSION + EXCLEXCL）、{@code (x)}（PARENTHESIZED）、
+   * 条件的 {@code CONDITION} 包装（`if (x)` 的值就是 x 的值）。这些包装只是语法标记，
+   * 表达式的值就是内层的值。
    */
   private static SyntaxTree.Node unwrapValueTransparent(SyntaxTree.Node node) {
     if (node == null || node.kind == null) return node;
@@ -2108,7 +2108,12 @@ public final class GraphExtractor {
     boolean isParen = "PARENTHESIZED".equals(k) || "PARENTHESIZED_EXPRESSION".equals(k);
     // 实参包装：`f(x)` 里 x 的值就是 VALUE_ARGUMENT 内部那个表达式的值。
     boolean isArgWrapper = "VALUE_ARGUMENT".equals(k);
-    if (!isPostfix && !isParen && !isArgWrapper) return node;
+    // 条件包装：Kotlin 的 IF/WHILE 把守卫包在 CONDITION 子节点里，其值即内层表达式的值；
+    // when 的守卫同理包在 WHEN_CONDITION_WITH_EXPRESSION 里（`a && b ->` 的值就是 [&&]）。
+    boolean isCondWrapper = "CONDITION".equals(k) || "WHEN_CONDITION_WITH_EXPRESSION".equals(k);
+    // 构造调用的被调类包装：`Foo()` 里 CONSTRUCTOR_CALLEE 包着类引用，其值即该类。
+    boolean isCtorCallee = "CONSTRUCTOR_CALLEE".equals(k);
+    if (!isPostfix && !isParen && !isArgWrapper && !isCondWrapper && !isCtorCallee) return node;
     // POSTFIX 只在运算符是"非空断言"这类不影响值的才算透明；`x++` 会改变语义，不能穿透。
     if (isPostfix) {
       boolean transparent = false;
@@ -2485,14 +2490,33 @@ public final class GraphExtractor {
   }
 
   private List<String> conditionValueIds(String file, SyntaxTree.Node node) {
-    SyntaxTree.Node expr = conditionExpression(node);
+    return guardValueIds(file, conditionExpression(node));
+  }
+
+  /**
+   * 守卫表达式的 CONTROLS 源：**整个表达式的值**（见 {@link #resultValueRuntimeId}）——
+   *
+   * <pre>
+   *   `if (read == -1L)`   → 运算符节点 [==]
+   *   `if (f(x))`          → 调用返回 CALLED_RETURN
+   *   `if (a &amp;&amp; b)`        → 运算符节点 [&amp;&amp;]
+   *   `isUpgradeRequest &amp;&amp; isUpgradeResponse ->` → 运算符节点 [&amp;&amp;]
+   * </pre>
+   *
+   * <p>这与"值 → 守卫哪个分支"的语义一致，也是旧项目的做法（分支边从逻辑节点出发，
+   * 见 {@code PrologDataBaseGen.cpp:298}）。
+   *
+   * <p><b>必须统一走这里，不能退回 {@link #collectValueIds}</b>：后者收集的是子树里的
+   * **叶子值引用**，对运算符表达式会漏掉运算符节点本身，于是退回"取每个操作数"——
+   * 表现在图上就是"运算符节点没有 CONTROLS，反而是它两侧的操作数各自有"。
+   * if/while/for 与 when/switch 四条路径都取守卫，全都得用本方法。
+   */
+  private List<String> guardValueIds(String file, SyntaxTree.Node expr) {
     List<String> out = new ArrayList<>();
     if (expr == null) return out;
-    // 守卫是谓词调用时(如 `while (f(x))`、`if (f(x))`)，守卫值是其返回(CALLED_RETURN)，而非实参读 `x`。
-    // 条件表达式可能被包装(非直接调用节点)，故递归找其中首个调用。
-    SyntaxTree.Node call = findConditionCall(expr);
-    if (call != null) {
-      out.add(runtimeId(project, file, call.range, GraphModel.VALUE_KIND_CALLED_RETURN));
+    String exprValue = resultValueRuntimeId(file, expr);
+    if (exprValue != null) {
+      out.add(exprValue);
       return out;
     }
     collectValueIds(file, expr, out);
@@ -2547,6 +2571,13 @@ public final class GraphExtractor {
     if (isKind(node.kind, NodeKind.DO_WHILE_LOOP)) {
       List<SyntaxTree.Node> kids = nonWhitespaceChildren(node);
       return kids.isEmpty() ? null : kids.get(kids.size() - 1);
+    }
+    // Kotlin 的 `for (i in <range>)`：没有 CONDITION 子节点，范围表达式在 **LOOP_RANGE** 里
+    //（形如 [for][LPAR][VALUE_PARAMETER][in][LOOP_RANGE][RPAR][BODY]）。不认它就会落到下面的
+    // "首个非空白子节点"，拿到 `for` **关键字**本身——它没有任何 occurrence，于是守卫为空、
+    // CONTROLS 全缺（实测 okhttp 358 个 Kotlin for 循环无一有 CONTROLS，占 LOOP 缺口的 99%）。
+    for (SyntaxTree.Node child : node.children) {
+      if (child.kind.equals("LOOP_RANGE")) return child;
     }
     // Loops: javac first child; Kotlin the CONDITION child.
     for (SyntaxTree.Node child : node.children) {

@@ -3858,6 +3858,189 @@ class GraphExtractorTest {
   }
 
   @Test
+  void conditionWithOperatorGuardControlsFromTheOperatorNode() {
+    // Kotlin: `if (read == -1L) { … }`
+    // 回归：conditionValueIds 一度只认"条件表达式里首个调用"，运算符表达式会落空 ——
+    // 该 IF 一条 CONTROLS 都没有。守卫应是**整个条件表达式的值**，即运算符节点 [==]。
+    // 实测 okhttp Http1ExchangeCodec.kt:441 即此形态（77 个含运算符的 IF 全部无 CONTROLS）。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node m = node("METHOD", 2, def("pkg/A#m().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node iff = node("IF", 4);
+    iff.range = new ScipRange(4, 6, 4, 30);
+    SyntaxTree.Node cond = node("CONDITION", 4);
+    SyntaxTree.Node cmp = node("BINARY_EXPRESSION", 4);
+    cmp.range = new ScipRange(4, 10, 4, 21);
+    SyntaxTree.Node readRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occRead = ref("pkg/A#read.", "IdentifierConstant", 4);
+    occRead.range = new ScipRange(4, 10, 4, 14);
+    readRef.children.add(node("IDENTIFIER", 4, occRead));
+    cmp.children.add(readRef);
+    cmp.children.add(opRef(4, 15, "EQEQ"));
+    SyntaxTree.Node oneLit = node("INTEGER_CONSTANT", 4);
+    oneLit.range = new ScipRange(4, 18, 4, 21);
+    cmp.children.add(oneLit);
+    cond.children.add(cmp);
+    iff.children.add(cond);
+    SyntaxTree.Node thenB = node("BLOCK", 5);
+    thenB.children.add(node("IDENTIFIER", 5, ref("pkg/A#a.", "IdentifierConstant", 5)));
+    iff.children.add(thenB);
+    body.children.add(iff);
+    m.children.add(body);
+    cls.children.add(m);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#m().", info(SymbolInformation.Kind.Method, "m"));
+    symbols.put("pkg/A#read.", info(SymbolInformation.Kind.Field, "read"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    assertEquals(1, ops.size(), "one operator node [==]: " + ops);
+    String eqId = String.valueOf(ops.get(0).get("_id"));
+    String ifId = "kotest::Foo.kt#4:6";
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_CONTROLS, eqId, ifId),
+        "CONTROLS must originate at the operator node [==]; edges="
+            + edgesOf(sink, GraphModel.REL_CONTROLS));
+  }
+
+  @Test
+  void kotlinForLoopGuardComesFromLoopRange() {
+    // Kotlin: `for (i in 0 until size) { … }`
+    // FOR 节点没有 CONDITION 子节点，范围表达式在 LOOP_RANGE 里；不认它就会落到
+    // "首个非空白子节点" = `for` 关键字本身（无 occurrence）→ 守卫为空、CONTROLS 全缺。
+    // 实测 okhttp 358 个 Kotlin for 循环无一有 CONTROLS。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node fun = node("FUN", 2, def("pkg/A#f().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node forNode = node("FOR", 4);
+    forNode.range = new ScipRange(4, 4, 4, 40);
+    forNode.children.add(node("for", 4));
+    forNode.children.add(node("LPAR", 4));
+    forNode.children.add(node("VALUE_PARAMETER", 4));
+    forNode.children.add(node("in", 4));
+    // LOOP_RANGE 里的范围表达式：`0 until size`（until 是调用）
+    SyntaxTree.Node loopRange = node("LOOP_RANGE", 4);
+    loopRange.range = new ScipRange(4, 14, 4, 26);
+    SyntaxTree.Node untilCall = node("CALL_EXPRESSION", 4);
+    untilCall.range = new ScipRange(4, 14, 4, 26);
+    untilCall.children.add(opRef(4, 16, "IDENTIFIER"));
+    untilCall.children.add(node("INTEGER_CONSTANT", 4));
+    SyntaxTree.Node sizeRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occSize = ref("pkg/A#size.", "IdentifierConstant", 4);
+    occSize.range = new ScipRange(4, 22, 4, 26);
+    sizeRef.children.add(node("IDENTIFIER", 4, occSize));
+    untilCall.children.add(sizeRef);
+    loopRange.children.add(untilCall);
+    forNode.children.add(loopRange);
+    SyntaxTree.Node bodyB = node("BODY", 5);
+    bodyB.children.add(node("IDENTIFIER", 5, ref("pkg/A#a.", "IdentifierConstant", 5)));
+    forNode.children.add(bodyB);
+    body.children.add(forNode);
+    fun.children.add(body);
+    cls.children.add(fun);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/A#size.", info(SymbolInformation.Kind.Field, "size"));
+    symbols.put("pkg/A#a.", info(SymbolInformation.Kind.Field, "a"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> loops =
+        nodesOf(sink, GraphModel.LABEL_CONDITION).stream()
+            .filter(c -> GraphModel.CONDITION_KIND_LOOP.equals(c.get("kind")))
+            .toList();
+    assertEquals(1, loops.size(), "one LOOP condition");
+    String loopId = String.valueOf(loops.get(0).get("_id"));
+    List<Map<String, Object>> ctl = edgesOf(sink, GraphModel.REL_CONTROLS);
+    assertFalse(
+        ctl.stream().filter(e -> loopId.equals(e.get("_to"))).toList().isEmpty(),
+        "Kotlin for-loop must have a CONTROLS guard; edges=" + ctl);
+  }
+
+  @Test
+  void whenGuardWithOperatorControlsFromTheOperatorNode() {
+    // Kotlin: `when { isUpgradeRequest && isUpgradeResponse -> { … } }`
+    // 回归：handleWhen 一度用 collectValueIds 取守卫，而它是**叶子值引用**收集器，
+    // 对运算符表达式会漏掉运算符节点本身、退回逐个操作数 —— 图上表现为
+    // "&& 节点没有 CONTROLS，反而是 isUpgradeRequest / isUpgradeResponse 各自有"。
+    // 实测 okhttp CallServerInterceptor.kt:141 即此形态。
+    SyntaxTree.Node cu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node cls = node("CLASS", 1, def("pkg/A#", "IdentifierType", 1));
+    SyntaxTree.Node m = node("METHOD", 2, def("pkg/A#m().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node body = node("BLOCK", 3);
+    SyntaxTree.Node when = node("WHEN", 4);
+    SyntaxTree.Node entry = node("WHEN_ENTRY", 4);
+    SyntaxTree.Node guardWrap = node("WHEN_CONDITION_WITH_EXPRESSION", 4);
+    SyntaxTree.Node and = node("BINARY_EXPRESSION", 4);
+    and.range = new ScipRange(4, 10, 4, 44);
+    SyntaxTree.Node reqRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occReq = ref("pkg/A#isUpgradeRequest.", "IdentifierConstant", 4);
+    occReq.range = new ScipRange(4, 10, 4, 27);
+    reqRef.children.add(node("IDENTIFIER", 4, occReq));
+    and.children.add(reqRef);
+    and.children.add(opRef(4, 28, "ANDAND"));
+    SyntaxTree.Node respRef = node("REFERENCE_EXPRESSION", 4);
+    SyntaxTree.OccurrenceData occResp = ref("pkg/A#isUpgradeResponse.", "IdentifierConstant", 4);
+    occResp.range = new ScipRange(4, 31, 4, 44);
+    respRef.children.add(node("IDENTIFIER", 4, occResp));
+    and.children.add(respRef);
+    guardWrap.children.add(and);
+    entry.children.add(guardWrap);
+    entry.children.add(node("ARROW", 4));
+    SyntaxTree.Node aBlock = node("BLOCK", 5);
+    aBlock.children.add(node("IDENTIFIER", 5, ref("pkg/A#a.", "IdentifierConstant", 5)));
+    entry.children.add(aBlock);
+    when.children.add(entry);
+    body.children.add(when);
+    m.children.add(body);
+    cls.children.add(m);
+    cu.children.add(cls);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#m().", info(SymbolInformation.Kind.Method, "m"));
+    for (String f : new String[] {"isUpgradeRequest.", "isUpgradeResponse.", "a."}) {
+      symbols.put("pkg/A#" + f, info(SymbolInformation.Kind.Field, f));
+    }
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> ops = operatorNodes(sink);
+    assertEquals(1, ops.size(), "one operator node [&&]: " + ops);
+    String andId = String.valueOf(ops.get(0).get("_id"));
+    List<Map<String, Object>> ctl = edgesOf(sink, GraphModel.REL_CONTROLS);
+    assertTrue(
+        ctl.stream().anyMatch(e -> andId.equals(e.get("_from"))),
+        "CONTROLS must originate at the [&&] operator node; edges=" + ctl);
+    // 两个操作数不应各自连 CONTROLS（那是退回 collectValueIds 的表现）。
+    for (String operand :
+        new String[] {"kotest::Foo.kt#4:10:FIELD", "kotest::Foo.kt#4:31:FIELD"}) {
+      assertFalse(
+          ctl.stream().anyMatch(e -> operand.equals(e.get("_from"))),
+          "operand " + operand + " must not carry CONTROLS when the guard is an operator");
+    }
+  }
+
+  @Test
   void operatorNodeIsNotMarkedReadSoFlowsInvariantHolds() {
     // 运算符节点是 FLOWS 的目标。若标 access=read，会撞上 flowsNeverTargetsAReadNode
     // 那条"数据流不得流向读取点"的不变量——故记作 operand（既非读也非写，是值的合成点）。
