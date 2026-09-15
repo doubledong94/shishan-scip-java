@@ -1342,7 +1342,7 @@ public final class GraphExtractor {
       handleAssignment(file, node);
     }
     if (isMemberSelectKind(node.kind)) {
-      handleMemberSelect(file, node);
+      handleMemberSelect(file, node, parent);
     }
     if (isIndexAccessKind(node.kind)) {
       handleIndexAccess(file, node);
@@ -1929,21 +1929,47 @@ public final class GraphExtractor {
 
 
   /** Nesting direction: the base object REF the field/member value it accesses. */
-  private void handleMemberSelect(String file, SyntaxTree.Node node) {
+  /**
+   * 该成员访问节点的 occurrence 是否是**被调函数符号**（即它其实是某个调用的调用点，
+   * 而非字段访问）。javac 把调用点记在 {@code MEMBER_SELECT} 自身、syntaxKind 为
+   * {@code IdentifierFunction}；字段访问则是 {@code IdentifierConstant}/{@code Identifier}。
+   */
+  private static boolean isCalleeReference(SyntaxTree.Node memberSelect) {
+    for (SyntaxTree.OccurrenceData occ : memberSelect.occurrences) {
+      if (occ.role == 0 && occ.syntaxKind != null && isFunctionSyntax(occ.syntaxKind)) return true;
+    }
+    SyntaxTree.Node member = memberOperand(memberSelect);
+    if (member == null) return false;
+    for (SyntaxTree.OccurrenceData occ : member.occurrences) {
+      if (occ.role == 0 && occ.syntaxKind != null && isFunctionSyntax(occ.syntaxKind)) return true;
+    }
+    return false;
+  }
+
+  private void handleMemberSelect(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
     // 基取**直接操作数**的值，不拍平到链根：`a.b().c()` 在 AST 里是逐层嵌套的成员访问，
     // 每层只有一个基。拍平会让每层都把边画到链根 `a` 上，`a` 的出度就随链长增长
     // （实测 okhttp 出度最大 25）。旧项目 RuntimeVisitor#visitExpressionReference 里
     // `resolvingItem->referencedBy = referencedBy` 是**单个指针**，一个表达式节点只有一个
     // 父表达式 —— 故 REF 的入度、出度都恒为 1（见 Relation.h 的 ResolvingItem）。
+    //
+    // javac 里"成员访问"与"它的调用"**同起点**：`response.handshake()` 是
+    //   METHOD_INVOCATION[25..45]
+    //     └─ MEMBER_SELECT[25..43](Response#handshake)
+    // 两者都算到 id `#163:25`。调用的 REF 由 enterInvocation 发（目标是 CalledMethod），
+    // 此处再发一条就是同一目标两条入边（实测 Java 残留 61 个）。
+    // 判据用"本节点的 occurrence 是被调函数符号"——那是调用点的特征，不是字段访问。
+    if (isCalleeReference(node)) return;
     SyntaxTree.Node base = firstOperand(node);
     SyntaxTree.Node memberNode = memberOperand(node);
     if (base == null || memberNode == null) return;
     // 成员是**调用**时由 enterInvocation 发 REF（目标为 CalledMethod），此处不重复发，
     // 否则该调用点会有两条入边（一条来自本方法、一条来自 enterInvocation）。
     if (isInvocationKind(memberNode.kind)) return;
-    // 基取"表达式的值"（单一），不 collectValueIds —— 后者会下钻整棵子树把所有值引用
-    // 都收进来，`f(a.b)` 里会连实参 a 一起收。
-    String baseId = resultValueRuntimeId(file, base);
+    // 基取"表达式的值"（单一）。用 refBaseId 而非 resultValueRuntimeId：后者的兜底
+    // firstValueRuntimeId 会**下钻复合表达式**，把 `(a?.clean() ?: b).map{}` 的外层 `.map`
+    // 也算成基 a —— 与内层 `.clean` 撞同一个基，该基就有了两条 REF 出边。
+    String baseId = refBaseId(file, base);
     if (baseId == null) return;
     SyntaxTree.OccurrenceData member = memberValueReference(node);
     if (member == null) return;
@@ -2079,7 +2105,8 @@ public final class GraphExtractor {
     // 实参（`f(a.b)` 取到 a），正是 `A.permitsRequestBody(request.method) && …`
     // 把源错取成 request 的根因。enterInvocation 用同一 id 建槽，故必然连得上。
     if (isInvocationKind(subtree.kind) && subtree.range != null) {
-      return runtimeId(project, file, subtree.range, GraphModel.VALUE_KIND_CALLED_RETURN);
+      // 位置必须与 enterInvocation 建的槽一致（都用被调名 occurrence），否则链式调用取不到槽。
+      return runtimeId(project, file, callSiteOccurrenceRange(subtree), GraphModel.VALUE_KIND_CALLED_RETURN);
     }
     if (isMemberSelectKind(subtree.kind)) {
       // `c.d` 的值 = 成员 d：取最后一个非分隔符子节点里的值引用。
@@ -2268,7 +2295,7 @@ public final class GraphExtractor {
   private void enterInvocation(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
     String symbol = invocationSymbol(node);
     if (symbol == null) return;
-    String id = runtimeId(project, file, node.range, null);
+    String id = callSiteId(file, node);
     Map<String, Object> props = new LinkedHashMap<>();
     String dispName;
     if (ScipSymbols.isLocal(symbol)) {
@@ -2378,7 +2405,7 @@ public final class GraphExtractor {
     }
 
     // Call result (calledReturn) → flows into the assignment LHS when this call is the RHS.
-    String callReturnId = runtimeId(project, file, node.range, GraphModel.VALUE_KIND_CALLED_RETURN);
+    String callReturnId = runtimeId(project, file, callSiteOccurrenceRange(node), GraphModel.VALUE_KIND_CALLED_RETURN);
     Map<String, Object> retProps = new LinkedHashMap<>();
     retProps.put("name", shortName(symbol) + "#");
     retProps.put("symbol", symbol);
@@ -2425,7 +2452,81 @@ public final class GraphExtractor {
   }
 
   /**
-   * 接收者的值（单一）。用 {@link #resultValueRuntimeId} 而非 {@link #collectValueIds}：
+   * REF 的基（单一值），**不向下搜**：复合表达式的基是它自己的值节点，若它没有值节点就
+   * 返回 null（不发边），绝不回退到"子树里第一个引用"。
+   *
+   * <p>这个区别正是 REF 入/出度 ≤ 1 的关键。{@link #resultValueRuntimeId} 的兜底
+   * {@link #firstValueRuntimeId} 会下钻，于是
+   * {@code (certificateChainCleaner?.clean(...) ?: peerCertificates).map { }} 里：
+   *
+   * <ul>
+   *   <li>内层 {@code .clean} 的基 = {@code certificateChainCleaner}（正确）
+   *   <li>外层 {@code .map} 的基也被下钻成同一个 {@code certificateChainCleaner}（错误）
+   * </ul>
+   *
+   * 于是一个节点两条 REF 出边。实测这类残留 52 个出度 2、62 个入度 2。
+   */
+  private String refBaseId(String file, SyntaxTree.Node base) {
+    SyntaxTree.Node inner = unwrapValueTransparent(base);
+    if (isInvocationKind(inner.kind) && inner.range != null) {
+      // 链式调用的基是**上一跳调用的结果**（CALLED_RETURN 槽），链由此串起来。
+      return runtimeId(project, file, callSiteOccurrenceRange(inner), GraphModel.VALUE_KIND_CALLED_RETURN);
+    }
+    if (isMemberSelectKind(inner.kind)) {
+      // 成员本身是**调用**时（Kotlin `x.f()` 作基），值是那个调用的返回值槽。
+      SyntaxTree.Node member = memberOperand(inner);
+      if (member != null && isInvocationKind(member.kind) && member.range != null) {
+        return runtimeId(project, file, callSiteOccurrenceRange(member), GraphModel.VALUE_KIND_CALLED_RETURN);
+      }
+      // 接收者一侧：`a.b` 作基（`a.b.c`）时值是成员 b。
+      SyntaxTree.Node recv = firstOperand(inner);
+      SyntaxTree.OccurrenceData occ = memberValueReference(inner);
+      if (occ != null) {
+        String k = valueKindFor(occ.syntaxKind);
+        if (k != null) return runtimeId(project, file, occ.range, k);
+      }
+      // 成员是函数名（`a.b()` 里的 b）：基落在接收者上。
+      //
+      // 接收者可能是**嵌套链的上一层**（javac `parse(..).newBuilder().fragment(null)`）：
+      // 外层 DQO 的接收者是内层 DQO，内层 DQO 的**尾**才是上一层调用。
+      // 必须取那个尾调用，不能一路下钻到链根 `parse(..)`——否则 parse 同时是
+      // newBuilder() 和 fragment() 的基，出度变 2（实测这类残留 285 个）。
+      SyntaxTree.Node prev = tailInvocation(recv);
+      if (prev != null && prev.range != null) {
+        return runtimeId(project, file, callSiteOccurrenceRange(prev), GraphModel.VALUE_KIND_CALLED_RETURN);
+      }
+      return recv == null || recv == inner ? null : refBaseId(file, recv);
+    }
+    // 简单引用（变量/字段/形参）或字面量：取它自身的值，不下钻。
+    for (SyntaxTree.OccurrenceData occ : inner.occurrences) {
+      if (occ.role != 0) continue;
+      String k = valueKindFor(occ.syntaxKind);
+      if (k != null) return runtimeId(project, file, occ.range, k);
+    }
+    return firstLiteralNodeId(file, inner);
+  }
+
+  /**
+   * 成员访问链里"上一层调用"的调用节点：沿嵌套成员访问的**接收者一侧**逐层下降，
+   * 最后那个位于尾部的 CALL_EXPRESSION/METHOD_INVOCATION 即是。
+   *
+   * <p>用于把 {@code parse(..).newBuilder().fragment(null)} 的基正确取成
+   * {@code newBuilder()} 而非链根的 {@code parse(..)}。取不到（不是调用链）返回 null。
+   */
+  private static SyntaxTree.Node tailInvocation(SyntaxTree.Node memberSelect) {
+    SyntaxTree.Node cur = memberSelect;
+    SyntaxTree.Node lastCall = null;
+    while (cur != null && isMemberSelectKind(cur.kind)) {
+      SyntaxTree.Node member = memberOperand(cur);
+      if (member != null && isInvocationKind(member.kind)) lastCall = member;
+      cur = firstOperand(cur);
+    }
+    if (cur != null && isInvocationKind(cur.kind)) lastCall = cur;
+    return lastCall;
+  }
+
+  /**
+   * 接收者的值（单一）。用 {@link #refBaseId} 而非 {@link #collectValueIds}：
    * 后者下钻整棵子树收集**所有**值引用，链式调用的基是嵌套多个 DQO 的大子树，
    * 会把 responseBuilder、request、exchange、connection 等一路全收进来，
    * 一个调用点凭空多出入度（实测入度最大 30）。
@@ -2434,7 +2535,7 @@ public final class GraphExtractor {
     List<String> out = new ArrayList<>();
     SyntaxTree.Node receiver = receiverSubtree(node, parent);
     if (receiver == null) return out;
-    String id = resultValueRuntimeId(file, receiver);
+    String id = refBaseId(file, receiver);
     if (id != null) out.add(id);
     return out;
   }
@@ -2867,6 +2968,52 @@ public final class GraphExtractor {
 
   private static String invocationSymbol(SyntaxTree.Node node) {
     return functionReferenceIn(node);
+  }
+
+  /**
+   * 调用点的**定位 occurrence**：本节点（或成员名子节点）上第一个函数符号引用。
+   *
+   * <p>调用节点的 id 不能取 {@code node.range}：javac 把一条调用链里的每个调用都放在**同一
+   * 起始列**（{@code response.body().string()} 的 body/string 都是 {@code 42:25}），
+   * 用节点 range 做 id 会让链上所有调用塌成一个 CalledMethod，同一个节点挂上多条 REF 入边
+   * （实测残留 62 个）。而被调名的 occurrence range 是**各自的**（body 在 34..38、
+   * string 在 41..47），用它定位即可区分。Kotlin 侧 occurrence 与节点 range 一致，取哪个都对。
+   */
+  private static SyntaxTree.OccurrenceData calleeOccurrence(SyntaxTree.Node node) {
+    for (SyntaxTree.OccurrenceData occ : node.occurrences) {
+      if (occ.role == 0 && occ.range != null && isFunctionSyntax(occ.syntaxKind)) return occ;
+    }
+    for (SyntaxTree.Node child : node.children) {
+      if (child.kind.equals("VALUE_ARGUMENT_LIST")) continue;
+      for (SyntaxTree.OccurrenceData occ : child.occurrences) {
+        if (occ.role == 0 && occ.range != null && isFunctionSyntax(occ.syntaxKind)) return occ;
+      }
+    }
+    return null;
+  }
+
+  /** 调用点的 id：与 {@link #callSiteOccurrenceRange} 同一位置（两者必须一致）。 */
+  private String callSiteId(String file, SyntaxTree.Node node) {
+    return runtimeId(project, file, callSiteOccurrenceRange(node), null);
+  }
+
+  /**
+   * 同 {@link #callSiteId}，供 CALLED_RETURN 槽复用同一位置。
+   *
+   * <p>仅当被调名 occurrence **严格落在节点跨度之内**（即节点 range 把接收者也包了进来，
+   * javac 链式调用就是这样）才改用它的位置；否则沿用节点 range。Kotlin 的
+   * CALL_EXPRESSION 起点就是被调名，两者相同，取哪个都对。
+   */
+  private static ScipRange callSiteOccurrenceRange(SyntaxTree.Node node) {
+    SyntaxTree.OccurrenceData occ = calleeOccurrence(node);
+    if (occ == null || occ.range == null || node.range == null) return node.range;
+    // 位置比较按 (行, 列) 字典序，不能只比同行——跨行链式调用里节点起点在上一行
+    // （`ConnectionSpec.Builder(...)` 起于 53:32，被调名在 54:9）。
+    boolean after =
+        occ.range.startLine() > node.range.startLine()
+            || (occ.range.startLine() == node.range.startLine()
+                && occ.range.startCharacter() > node.range.startCharacter());
+    return after ? occ.range : node.range;
   }
 
   /** First function-syntax reference in pre-order (skips value arguments). */
