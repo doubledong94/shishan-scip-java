@@ -4270,6 +4270,48 @@ class GraphExtractorTest {
   }
 
   @Test
+  void kotlinPropertyAccessStillEmitsRefDespiteDualOccurrence() {
+    // `val exchange = realChain.exchange`：Kotlin 属性访问在**同一个 IDENTIFIER** 上
+    // 同时挂 `Identifier`（属性）和 `IdentifierFunction`（getter）。曾按"有函数符号就是
+    // 调用点"判据跳过，导致这条属性访问一条 REF 都不发（实测 realChain@33:19 失去出边）。
+    // 判据必须是"父节点是不是调用"，与 occurrence 的符号类型无关。
+    SyntaxTree.Node dot = node("DOT_QUALIFIED_EXPRESSION", 6);
+    // 接收者是 REFERENCE_EXPRESSION，occurrence 挂在它的 IDENTIFIER 子节点上
+    // （真实树里 REFERENCE_EXPRESSION 自有 occurrence 数为 0）——基础必须能穿透这层包装。
+    SyntaxTree.Node recvRef = node("REFERENCE_EXPRESSION", 6);
+    recvRef.children.add(nodeAt("IDENTIFIER", 6, 4, 13,
+        refAt("local 0", "IdentifierLocal", 6, 4, 13)));
+    dot.children.add(recvRef);
+    dot.children.add(node("DOT", 6));
+    SyntaxTree.Node memberRef = node("REFERENCE_EXPRESSION", 6);
+    SyntaxTree.Node member = nodeAt("IDENTIFIER", 6, 14, 22,
+        refAt("pkg/RealChain#exchange.", "Identifier", 6, 14, 22));
+    // 同一位置再挂一个 getter occurrence —— 正是当初误判的来源。
+    member.occurrences.add(refAt("pkg/RealChain#exchange.", "IdentifierFunction", 6, 14, 22));
+    memberRef.children.add(member);
+    dot.children.add(memberRef);
+
+    SyntaxTree.Node cu = kotlinFileWithBody(dot);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/RealChain#exchange.", info(SymbolInformation.Kind.Field, "exchange"));
+    symbols.put("local 0", info(SymbolInformation.Kind.Variable, "realChain"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_REF,
+            "kotest::Foo.kt#6:4:LOCAL_VAR", "kotest::Foo.kt#6:14:FIELD"),
+        "属性访问即使同时挂 getter occurrence，也必须发 REF: "
+            + sink.edges.stream().filter(e -> GraphModel.REL_REF.equals(e.get("_type"))).toList());
+  }
+
+  @Test
   void kotlinCallWithoutMemberSelectHasNoReceiver() {
     // 裸调用 `baz()`（无接收者）：调用没有父成员访问，不应凭空造出接收者 REF。
     SyntaxTree.Node call = node("CALL_EXPRESSION", 6);

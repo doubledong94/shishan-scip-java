@@ -1929,23 +1929,6 @@ public final class GraphExtractor {
 
 
   /** Nesting direction: the base object REF the field/member value it accesses. */
-  /**
-   * 该成员访问节点的 occurrence 是否是**被调函数符号**（即它其实是某个调用的调用点，
-   * 而非字段访问）。javac 把调用点记在 {@code MEMBER_SELECT} 自身、syntaxKind 为
-   * {@code IdentifierFunction}；字段访问则是 {@code IdentifierConstant}/{@code Identifier}。
-   */
-  private static boolean isCalleeReference(SyntaxTree.Node memberSelect) {
-    for (SyntaxTree.OccurrenceData occ : memberSelect.occurrences) {
-      if (occ.role == 0 && occ.syntaxKind != null && isFunctionSyntax(occ.syntaxKind)) return true;
-    }
-    SyntaxTree.Node member = memberOperand(memberSelect);
-    if (member == null) return false;
-    for (SyntaxTree.OccurrenceData occ : member.occurrences) {
-      if (occ.role == 0 && occ.syntaxKind != null && isFunctionSyntax(occ.syntaxKind)) return true;
-    }
-    return false;
-  }
-
   private void handleMemberSelect(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
     // 基取**直接操作数**的值，不拍平到链根：`a.b().c()` 在 AST 里是逐层嵌套的成员访问，
     // 每层只有一个基。拍平会让每层都把边画到链根 `a` 上，`a` 的出度就随链长增长
@@ -1956,10 +1939,14 @@ public final class GraphExtractor {
     // javac 里"成员访问"与"它的调用"**同起点**：`response.handshake()` 是
     //   METHOD_INVOCATION[25..45]
     //     └─ MEMBER_SELECT[25..43](Response#handshake)
-    // 两者都算到 id `#163:25`。调用的 REF 由 enterInvocation 发（目标是 CalledMethod），
+    // 两者都算到同一个 id。调用的 REF 由 enterInvocation 发（目标是 CalledMethod），
     // 此处再发一条就是同一目标两条入边（实测 Java 残留 61 个）。
-    // 判据用"本节点的 occurrence 是被调函数符号"——那是调用点的特征，不是字段访问。
-    if (isCalleeReference(node)) return;
+    //
+    // 判据是**父节点是不是调用**，不能看 occurrence 里有函数符号：Kotlin 的属性访问
+    // （`realChain.exchange`）会在同一个 IDENTIFIER 上同时挂 `Identifier`（属性）
+    // 和 `IdentifierFunction`（getter），按符号类型判会把属性访问全误判成调用点、
+    // 一条 REF 都不发（实测 CallServerInterceptor 的 realChain 因此失去出边）。
+    if (parent != null && isInvocationKind(parent.kind) && memberOperand(parent) == node) return;
     SyntaxTree.Node base = firstOperand(node);
     SyntaxTree.Node memberNode = memberOperand(node);
     if (base == null || memberNode == null) return;
@@ -2498,10 +2485,22 @@ public final class GraphExtractor {
       return recv == null || recv == inner ? null : refBaseId(file, recv);
     }
     // 简单引用（变量/字段/形参）或字面量：取它自身的值，不下钻。
-    for (SyntaxTree.OccurrenceData occ : inner.occurrences) {
-      if (occ.role != 0) continue;
-      String k = valueKindFor(occ.syntaxKind);
-      if (k != null) return runtimeId(project, file, occ.range, k);
+    //
+    // 产 occurrence 的标识符可能被一层**无 occurrence 的包装**裹着：Kotlin 的
+    // `realChain.exchange` 里接收者是 REFERENCE_EXPRESSION，occurrence 挂在它的
+    // IDENTIFIER 子节点上（REFERENCE_EXPRESSION 自有 occurrence 数为 0）。
+    // 只看 inner.occurrences 会取不到值 → 返回 null → 边根本不发
+    // （实测 realChain@33:19 一条 REF 都没有的根因）。
+    for (SyntaxTree.Node cur = inner; cur != null; ) {
+      for (SyntaxTree.OccurrenceData occ : cur.occurrences) {
+        if (occ.role != 0) continue;
+        String k = valueKindFor(occ.syntaxKind);
+        if (k != null) return runtimeId(project, file, occ.range, k);
+      }
+      // 只有单个非空白子节点时才继续往下（`REFERENCE_EXPRESSION → IDENTIFIER`），
+      // 多子节点说明是复合表达式，下钻会取错值。
+      List<SyntaxTree.Node> kids = nonWhitespaceChildren(cur);
+      cur = kids.size() == 1 ? kids.get(0) : null;
     }
     return firstLiteralNodeId(file, inner);
   }
@@ -2980,6 +2979,10 @@ public final class GraphExtractor {
    * string 在 41..47），用它定位即可区分。Kotlin 侧 occurrence 与节点 range 一致，取哪个都对。
    */
   private static SyntaxTree.OccurrenceData calleeOccurrence(SyntaxTree.Node node) {
+    // 只对**真正的调用节点**找被调名。不能拿"有函数符号"当判据：Kotlin 属性访问
+    // （`realChain.exchange`）同一个 IDENTIFIER 上既有 `Identifier` 又有 `IdentifierFunction`
+    // （getter），会把属性访问也算成调用点、拿到一个错误的位置。
+    if (node == null || !isInvocationKind(node.kind)) return null;
     for (SyntaxTree.OccurrenceData occ : node.occurrences) {
       if (occ.role == 0 && occ.range != null && isFunctionSyntax(occ.syntaxKind)) return occ;
     }
