@@ -9,7 +9,7 @@ package org.scip_code.scip_java.aggregator.graph;
  *   <li>{@code Class}, {@code Method}, {@code Field}: declaration layer.
  *   <li>{@code Value}: runtime value occurrences (reads/writes/called params/returns), distinguished
  *       by the {@code kind} property.
- *   <li>{@code CalledMethod}: one call site instance (also the ARG_OF / RET_OF hub).
+ *   <li>{@code CalledMethod}: one call site instance (also the PARAM_TO_METHOD / METHOD_TO_RETURN hub).
  *   <li>{@code Condition}: a branch node (if/else-if/else/loop).
  * </ul>
  */
@@ -35,8 +35,20 @@ public final class GraphModel {
   public static final String REL_ELSE = "ELSE";
   public static final String REL_LEADS_TO = "LEADS_TO";
   public static final String REL_CALLS = "CALLS";
-  public static final String REL_ARG_OF = "ARG_OF";
-  public static final String REL_RET_OF = "RET_OF";
+  /**
+   * 调用点接头边（数据轴 ↔ 调用分形轴的交接，本身不成维度）。
+   *
+   * <p>命名即方向，与旧项目 3 元 Prolog 事实 {@code calledParamToCalledReturn} /
+   * {@code calledMethodToCalledReturn} 的 {@code XxxToYyy} 命名一脉相承：
+   * <pre>
+   *   CALLED_PARAM  ──PARAM_TO_METHOD──>  CalledMethod  ──METHOD_TO_RETURN──>  CALLED_RETURN
+   *        实参                              调用点                                返回值
+   * </pre>
+   * 于是"实参 → 调用 → 返回"是一条同向可走通的链（中间的 METHOD_TO_RETURN 与
+   * CalledMethod→CALLED_RETURN 的 NEXT 同向）。
+   */
+  public static final String REL_PARAM_TO_METHOD = "PARAM_TO_METHOD";
+  public static final String REL_METHOD_TO_RETURN = "METHOD_TO_RETURN";
   public static final String REL_FLOWS = "FLOWS";
   public static final String REL_CONTROLS = "CONTROLS";
   public static final String REL_REF = "REF";

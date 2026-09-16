@@ -259,7 +259,7 @@ class GraphExtractorTest {
     boolean argLinked =
         args.stream()
             .filter(v -> GraphModel.VALUE_KIND_CALLED_PARAM.equals(v.get("kind")))
-            .anyMatch(v -> hasEdge(sink, GraphModel.REL_ARG_OF, (String) v.get("_id"), callId));
+            .anyMatch(v -> hasEdge(sink, GraphModel.REL_PARAM_TO_METHOD, (String) v.get("_id"), callId));
     assertTrue(argLinked, "kotlin argument ARG_OF the call");
   }
 
@@ -4270,13 +4270,19 @@ class GraphExtractorTest {
   }
 
   @Test
-  void calledReturnIsBoundToItsCallSiteViaRetOf() {
-    // RET_OF 是 ARG_OF 的反向搭档：实参进调用点（ARG_OF）、返回值出调用点（RET_OF）。
-    // 此前 GraphModel 里有常量却从未 addEdge，`-[:RET_OF]->` 的查询静默返回空集，
-    // CALLED_RETURN 与调用点的归属只能靠 id 位置前缀隐式拼出。
+  void callSiteBridgesParamAndReturnInOneDirection() {
+    // 调用点接头边，命名即方向，拼成一条同向链：
+    //   CALLED_PARAM ──PARAM_TO_METHOD──> CalledMethod ──METHOD_TO_RETURN──> CALLED_RETURN
+    // （旧名 ARG_OF / RET_OF 已废弃：RET_OF 原先方向相反，与 NEXT 撞在同一对节点上。）
     SyntaxTree.Node call = node("CALL_EXPRESSION", 6);
     call.children.add(node("OPERATION_REFERENCE", 6,
         ref("pkg/Foo#baz().", "IdentifierFunction", 6)));
+    SyntaxTree.Node argList = node("VALUE_ARGUMENT_LIST", 6);
+    SyntaxTree.Node arg = node("VALUE_ARGUMENT", 6);
+    arg.children.add(nodeAt("IDENTIFIER", 6, 7, 8,
+        refAt("local 3", "IdentifierLocal", 6, 7, 8)));
+    argList.children.add(arg);
+    call.children.add(argList);
 
     SyntaxTree.Node cu = kotlinFileWithBody(call);
 
@@ -4284,6 +4290,7 @@ class GraphExtractorTest {
     symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
     symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
     symbols.put("pkg/Foo#baz().", info(SymbolInformation.Kind.Method, "baz"));
+    symbols.put("local 3", info(SymbolInformation.Kind.Variable, "x"));
 
     MemorySink sink = new MemorySink();
     GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
@@ -4293,15 +4300,32 @@ class GraphExtractorTest {
     List<Map<String, Object>> calls = nodesOf(sink, GraphModel.LABEL_CALLED_METHOD);
     assertEquals(1, calls.size(), "one call site");
     String callId = (String) calls.get(0).get("_id");
+
+    // 实参槽 → 调用点
+    String paramSlot =
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .filter(v -> GraphModel.VALUE_KIND_CALLED_PARAM.equals(v.get("kind")))
+            .map(v -> (String) v.get("_id"))
+            .findFirst()
+            .orElseThrow();
     assertTrue(
-        hasNode(sink, GraphModel.LABEL_VALUE, "kotest::Foo.kt#6:0:CALLED_RETURN"),
-        "calledReturn 节点存在");
+        hasEdge(sink, GraphModel.REL_PARAM_TO_METHOD, paramSlot, callId),
+        "PARAM_TO_METHOD: 实参槽 → 调用点，实际边: "
+            + sink.edges.stream().filter(e -> GraphModel.REL_PARAM_TO_METHOD.equals(e.get("_type"))).toList());
+    // 调用点 → 返回值（新方向：不再是 返回值 → 调用点）
+    String retSlot = "kotest::Foo.kt#6:0:CALLED_RETURN";
     assertTrue(
-        hasEdge(sink, GraphModel.REL_RET_OF,
-            "kotest::Foo.kt#6:0:CALLED_RETURN", callId),
-        "RET_OF: 返回值 → 它的调用点，实际边: "
-            + sink.edges.stream().filter(e -> GraphModel.REL_RET_OF.equals(e.get("_type"))).toList());
+        hasNode(sink, GraphModel.LABEL_VALUE, retSlot), "calledReturn 节点存在");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_METHOD_TO_RETURN, callId, retSlot),
+        "METHOD_TO_RETURN: 调用点 → 返回值，实际边: "
+            + sink.edges.stream().filter(e -> GraphModel.REL_METHOD_TO_RETURN.equals(e.get("_type"))).toList());
+    // 反向不该有边
+    assertFalse(
+        hasEdge(sink, GraphModel.REL_METHOD_TO_RETURN, retSlot, callId),
+        "METHOD_TO_RETURN 不得反向");
   }
+
 
   @Test
   void kotlinPropertyAccessStillEmitsRefDespiteDualOccurrence() {

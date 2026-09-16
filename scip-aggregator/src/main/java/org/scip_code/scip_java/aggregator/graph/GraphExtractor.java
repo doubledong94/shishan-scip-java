@@ -42,7 +42,7 @@ import org.scip_code.scip_java.shared.SyntaxTree;
  * argument passing, return), {@code CONTROLS} (value guards a branch), {@code REF} (receiver
  * reaches a call), {@code ROOT}/{@code SUB}/{@code ELSE}/{@code LEADS_TO} (branches; {@code
  * LEADS_TO} also anchors each runtime node — call site or Value — to its enclosing condition /
- * method root, all in the unified Condition->node direction), {@code CALLS}/{@code ARG_OF} (calls).
+ * method root, all in the unified Condition->node direction), {@code CALLS}/{@code PARAM_TO_METHOD} (calls).
  */
 public final class GraphExtractor {
 
@@ -630,7 +630,7 @@ public final class GraphExtractor {
    * Cross-function order (called at the end of {@link #emitRelationships()}).
    *
    * <p><b>不再建立跨函数的 NEXT 边</b>：NEXT(时序)只表达<b>单个方法体内</b>的事件先后。
-   * 跨函数关系由 {@code CALLS}/{@code RET_OF}/{@code ARG_OF} 等逻辑边表达，但不再用 NEXT 把
+   * 跨函数关系由 {@code CALLS}/{@code METHOD_TO_RETURN}/{@code PARAM_TO_METHOD} 等逻辑边表达，但不再用 NEXT 把
    * 调用点接到被调方法首事件、或被调方法退出接到调用返回。这样 NEXT 从某方法 {@code ROOT} 条件
    * 沿可达走时只会留在该函数体内，不会被 NEXT 漏进同文件/其他文件的方法——'按函数限域'才干净。
    */
@@ -2313,7 +2313,7 @@ public final class GraphExtractor {
 
     // 调用点(以及其 Value 数据作用域)经 NEXT 链被其条件/方法根遍历到，不再用 LEADS_TO 逐节点锚定。
 
-    // Runtime value nodes for the arguments → ARG_OF; the argument's value flows into the slot.
+    // Runtime value nodes for the arguments → PARAM_TO_METHOD; the argument's value flows into the slot.
     // 实参槽/调用/返回不在 enter 时入链，而是压进 pendingCallChains，在调用节点 exit 时才统一入链
     // （exit 顺序在实参子表达式读取之后），保证执行序 ...→实参求值→实参槽→调用→返回→...。
     java.util.List<EventRef> callChain = new ArrayList<>();
@@ -2360,7 +2360,13 @@ public final class GraphExtractor {
       // 槽**不进 callChain**：它已在 enterInvocation 里经 pendingArgSlots 登记，会在该实参
       // 子树 exit 时入链。留在 callChain 会导致 exit 时再入一次（重复的 NEXT 边）。
       slotByArgNode.put(arg, new EventRef(valueId, GraphModel.LABEL_VALUE));
-      writer.addEdge(GraphModel.REL_ARG_OF, GraphModel.LABEL_VALUE, valueId, GraphModel.LABEL_CALLED_METHOD, id);
+      // PARAM_TO_METHOD：实参槽 → 它所属的调用点（数据进调用）。
+      writer.addEdge(
+          GraphModel.REL_PARAM_TO_METHOD,
+          GraphModel.LABEL_VALUE,
+          valueId,
+          GraphModel.LABEL_CALLED_METHOD,
+          id);
       // The argument expression's value flows into this call slot.
       // 源取"表达式的值"：`f(c.d)` 的值是成员 d，不是接收者 c（见 resultValueRuntimeId）。
       // 具名实参 `f(name = expr)` 要剥掉名字与等号，否则取值会命中名字本身。
@@ -2402,10 +2408,14 @@ public final class GraphExtractor {
     retProps.put("colEnd", rangeColEnd(node));
     retProps.put("kind", GraphModel.VALUE_KIND_CALLED_RETURN);
     writer.addNode(GraphModel.LABEL_VALUE, callReturnId, retProps);
-    // RET_OF：本调用的结果值归属于哪个调用点（ARG_OF 的反向搭档——实参进、返回出）。
-    // 此前只在 GraphModel 有常量、从未 addEdge，导致 `-[:RET_OF]->` 的查询静默返回空集；
-    // CALLED_RETURN 与 CalledMethod 的归属只能靠 id 位置前缀隐式拼出来。
-    writer.addEdge(GraphModel.REL_RET_OF, GraphModel.LABEL_VALUE, callReturnId, GraphModel.LABEL_CALLED_METHOD, id);
+    // METHOD_TO_RETURN：调用点 → 本调用产出的返回值（数据出调用）。
+    // 与 PARAM_TO_METHOD 拼成同向链：CALLED_PARAM → CalledMethod → CALLED_RETURN。
+    writer.addEdge(
+        GraphModel.REL_METHOD_TO_RETURN,
+        GraphModel.LABEL_CALLED_METHOD,
+        id,
+        GraphModel.LABEL_VALUE,
+        callReturnId);
     // Deferred with the rest of this call's chain (same list referenced by pendingCallChains top).
     callChain.add(new EventRef(callReturnId, GraphModel.LABEL_VALUE));
     // Cross-function order: the callee's exit events flow into this call's result.
