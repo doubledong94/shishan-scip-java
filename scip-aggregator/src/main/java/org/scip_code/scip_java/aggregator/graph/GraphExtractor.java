@@ -2402,6 +2402,10 @@ public final class GraphExtractor {
     retProps.put("colEnd", rangeColEnd(node));
     retProps.put("kind", GraphModel.VALUE_KIND_CALLED_RETURN);
     writer.addNode(GraphModel.LABEL_VALUE, callReturnId, retProps);
+    // RET_OF：本调用的结果值归属于哪个调用点（ARG_OF 的反向搭档——实参进、返回出）。
+    // 此前只在 GraphModel 有常量、从未 addEdge，导致 `-[:RET_OF]->` 的查询静默返回空集；
+    // CALLED_RETURN 与 CalledMethod 的归属只能靠 id 位置前缀隐式拼出来。
+    writer.addEdge(GraphModel.REL_RET_OF, GraphModel.LABEL_VALUE, callReturnId, GraphModel.LABEL_CALLED_METHOD, id);
     // Deferred with the rest of this call's chain (same list referenced by pendingCallChains top).
     callChain.add(new EventRef(callReturnId, GraphModel.LABEL_VALUE));
     // Cross-function order: the callee's exit events flow into this call's result.

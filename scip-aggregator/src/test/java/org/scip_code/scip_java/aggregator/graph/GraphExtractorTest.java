@@ -4270,6 +4270,40 @@ class GraphExtractorTest {
   }
 
   @Test
+  void calledReturnIsBoundToItsCallSiteViaRetOf() {
+    // RET_OF 是 ARG_OF 的反向搭档：实参进调用点（ARG_OF）、返回值出调用点（RET_OF）。
+    // 此前 GraphModel 里有常量却从未 addEdge，`-[:RET_OF]->` 的查询静默返回空集，
+    // CALLED_RETURN 与调用点的归属只能靠 id 位置前缀隐式拼出。
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 6);
+    call.children.add(node("OPERATION_REFERENCE", 6,
+        ref("pkg/Foo#baz().", "IdentifierFunction", 6)));
+
+    SyntaxTree.Node cu = kotlinFileWithBody(call);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/Foo#baz().", info(SymbolInformation.Kind.Method, "baz"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", cu);
+    extractor.emitRelationships();
+
+    List<Map<String, Object>> calls = nodesOf(sink, GraphModel.LABEL_CALLED_METHOD);
+    assertEquals(1, calls.size(), "one call site");
+    String callId = (String) calls.get(0).get("_id");
+    assertTrue(
+        hasNode(sink, GraphModel.LABEL_VALUE, "kotest::Foo.kt#6:0:CALLED_RETURN"),
+        "calledReturn 节点存在");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_RET_OF,
+            "kotest::Foo.kt#6:0:CALLED_RETURN", callId),
+        "RET_OF: 返回值 → 它的调用点，实际边: "
+            + sink.edges.stream().filter(e -> GraphModel.REL_RET_OF.equals(e.get("_type"))).toList());
+  }
+
+  @Test
   void kotlinPropertyAccessStillEmitsRefDespiteDualOccurrence() {
     // `val exchange = realChain.exchange`：Kotlin 属性访问在**同一个 IDENTIFIER** 上
     // 同时挂 `Identifier`（属性）和 `IdentifierFunction`（getter）。曾按"有函数符号就是
