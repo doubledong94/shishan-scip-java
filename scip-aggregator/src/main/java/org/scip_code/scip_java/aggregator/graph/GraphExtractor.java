@@ -1921,9 +1921,12 @@ public final class GraphExtractor {
     // 且分支尾能以该写为合并点。用赋值节点末行作冲排边界。
     writeFlushLines.put(writeId, rangeEndLine(node));
     // 源取"表达式的值"：`a.b = c.d` 里是成员 d，不是接收者 c（见 resultValueRuntimeId）。
-    String rhsId = resultValueRuntimeId(file, rhs);
-    if (rhsId != null && !rhsId.equals(writeId)) {
-      writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, rhsId, GraphModel.LABEL_VALUE, writeId);
+    // when/if 表达式可能有多个分支体，每个分支体都应该有一条 FLOWS 边。
+    List<String> rhsIds = resultValueRuntimeIds(file, rhs);
+    for (String rhsId : rhsIds) {
+      if (rhsId != null && !rhsId.equals(writeId)) {
+        writer.addEdge(GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, rhsId, GraphModel.LABEL_VALUE, writeId);
+      }
     }
   }
 
@@ -2079,41 +2082,73 @@ public final class GraphExtractor {
    * 取第一个引用的行为——它们的"值"就是其内部那个唯一的取值点。
    */
   private String resultValueRuntimeId(String file, SyntaxTree.Node subtree) {
-    if (subtree == null) return null;
+    List<String> ids = resultValueRuntimeIds(file, subtree);
+    return ids.isEmpty() ? null : ids.get(0);
+  }
+
+  /**
+   * 返回表达式"值"对应的所有 runtimeId（when/if 可能有多个分支体，每个分支体一个）。
+   */
+  private List<String> resultValueRuntimeIds(String file, SyntaxTree.Node subtree) {
+    List<String> result = new ArrayList<>();
+    if (subtree == null) return result;
     // 穿透不改变值的透明包装：`x!!`（非空断言）、`(x)`（括号）等的值就是其内层的值。
-    // 不穿透会让 `val a = b.c!!` 取到"第一个引用" b，而不是成员 c。
     SyntaxTree.Node inner = unwrapValueTransparent(subtree);
-    if (inner != subtree) return resultValueRuntimeId(file, inner);
-    // 运算符表达式的值 = 它的运算符节点（各操作数汇聚于此）。这正是修复
-    // `x = a && b` 把源错取成接收者的关键：下游只认 [&&]，不再取某个操作数。
+    if (inner != subtree) return resultValueRuntimeIds(file, inner);
+    // 运算符表达式的值 = 它的运算符节点（各操作数汇聚于此）。
     String opId = operatorNodeId(file, subtree);
-    if (opId != null) return opId;
-    // 调用表达式的值 = 它的返回值槽 CALLED_RETURN。不取内部第一个引用——那会取到
-    // 实参（`f(a.b)` 取到 a），正是 `A.permitsRequestBody(request.method) && …`
-    // 把源错取成 request 的根因。enterInvocation 用同一 id 建槽，故必然连得上。
+    if (opId != null) { result.add(opId); return result; }
+    // 调用表达式的值 = 它的返回值槽 CALLED_RETURN。
     if (isInvocationKind(subtree.kind) && subtree.range != null) {
-      // 位置必须与 enterInvocation 建的槽一致（都用被调名 occurrence），否则链式调用取不到槽。
-      return runtimeId(project, file, callSiteOccurrenceRange(subtree), GraphModel.VALUE_KIND_CALLED_RETURN);
+      result.add(runtimeId(project, file, callSiteOccurrenceRange(subtree), GraphModel.VALUE_KIND_CALLED_RETURN));
+      return result;
     }
     if (isMemberSelectKind(subtree.kind)) {
-      // `c.d` 的值 = 成员 d：取最后一个非分隔符子节点里的值引用。
       SyntaxTree.Node member = memberOperand(subtree);
       if (member != null) {
-        String memberId = resultValueRuntimeId(file, member);
-        if (memberId != null) return memberId;
+        List<String> memberIds = resultValueRuntimeIds(file, member);
+        if (!memberIds.isEmpty()) return memberIds;
       }
     }
-    // when 表达式的值 = 各分支体的值（不是条件变量）。遍历分支体取第一个值引用。
+    // when 表达式的值 = 各分支体最后一个表达式的值。
     if ("WHEN".equals(subtree.kind)) {
       for (SyntaxTree.Node entry : branchChildren(subtree)) {
         SyntaxTree.Node body = whenBody(entry);
         if (body != null) {
-          String bodyId = resultValueRuntimeId(file, body);
-          if (bodyId != null) return bodyId;
+          SyntaxTree.Node lastExpr = body;
+          if ("BLOCK".equals(body.kind) && body.children != null) {
+            for (int i = body.children.size() - 1; i >= 0; i--) {
+              SyntaxTree.Node c = body.children.get(i);
+              if (c.kind != null && !c.kind.equals("WHITE_SPACE") && !c.kind.equals("RBRACE") && !c.kind.equals("LBRACE") && !c.kind.equals("EOL")) {
+                lastExpr = c;
+                break;
+              }
+            }
+          }
+          String bodyId = resultValueRuntimeId(file, lastExpr);
+          if (bodyId != null) result.add(bodyId);
         }
       }
+      if (!result.isEmpty()) return result;
     }
-    return firstValueRuntimeId(file, subtree);
+    // if 表达式的值 = 两个分支体的值。
+    if ("IF".equals(subtree.kind) || "IF_EXPRESSION".equals(subtree.kind)) {
+      // if 有 then 和 else 两个分支
+      List<SyntaxTree.Node> branchBodies = new ArrayList<>();
+      for (SyntaxTree.Node c : subtree.children) {
+        if ("BLOCK".equals(c.kind) || "IF_EXPRESSION".equals(c.kind)) {
+          branchBodies.add(c);
+        }
+      }
+      for (SyntaxTree.Node branchBody : branchBodies) {
+        String bodyId = resultValueRuntimeId(file, branchBody);
+        if (bodyId != null) result.add(bodyId);
+      }
+      if (!result.isEmpty()) return result;
+    }
+    String firstId = firstValueRuntimeId(file, subtree);
+    if (firstId != null) result.add(firstId);
+    return result;
   }
 
   /**
