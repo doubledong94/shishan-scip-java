@@ -2103,6 +2103,16 @@ public final class GraphExtractor {
         if (memberId != null) return memberId;
       }
     }
+    // when 表达式的值 = 各分支体的值（不是条件变量）。遍历分支体取第一个值引用。
+    if ("WHEN".equals(subtree.kind)) {
+      for (SyntaxTree.Node entry : branchChildren(subtree)) {
+        SyntaxTree.Node body = whenBody(entry);
+        if (body != null) {
+          String bodyId = resultValueRuntimeId(file, body);
+          if (bodyId != null) return bodyId;
+        }
+      }
+    }
     return firstValueRuntimeId(file, subtree);
   }
 
