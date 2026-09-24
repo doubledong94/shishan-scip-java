@@ -116,6 +116,27 @@ public final class GraphExtractor {
     }
   }
   private final java.util.List<ArgSlotFixup> pendingArgFixups = new java.util.ArrayList<>();
+
+  /** 跨方法传参绑定：实参槽 i → 被调方法第 i 个形参声明。延后到 {@link #emitRelationships()} 发。 */
+  private static final class ParamBinding {
+    final String calleeSymbol;
+    final java.util.List<String> slotIds;
+
+    ParamBinding(String calleeSymbol, java.util.List<String> slotIds) {
+      this.calleeSymbol = calleeSymbol;
+      this.slotIds = slotIds;
+    }
+  }
+
+  /**
+   * 待发的跨方法传参绑定。
+   *
+   * <p>为什么必须延后：`paramsByMethod` 只在处理到**被调方声明所在文件**时才填充，而文件处理顺序
+   * 不定（聚合器按路径排序后仍然与被调方顺序无关）。原先在调用点当场发这条边、`paramsByMethod`
+   * 里还没有就走了，**之后再无补正** —— 实测 Exchange.kt 的 38 个 CALLED_PARAM 全部没有出 FLOWS，
+   * 而 CallTest.kt 的有。改成与 `HAS_PARAM`/`DECLARES` 同样的收尾统一发。
+   */
+  private final java.util.List<ParamBinding> pendingParamBindings = new java.util.ArrayList<>();
   // Local-symbol 调用点的标签后置补正：enterInvocation 时 localNamesByFile 可能还没处理到该 local 的声明
   // （Kotlin 匿名对象/lambda/局部函数的被调方只有 `local N` 符号），全文件跑完后再把 `local N` 换成它的
   // 源码局部名，避免 CALLED_METHOD 标签显示成裸数字 `N`。存 (callId, file, localSymbol)。
@@ -533,6 +554,27 @@ public final class GraphExtractor {
     pendingArgFixups.clear();
   }
 
+  /**
+   * 全部文件提取完后发「实参槽 i → 被调方法第 i 个形参」的 FLOWS 边（跨方法传参绑定）。
+   *
+   * <p>与 {@link #fixupArgSlots()} 同理：调用点被处理时被调方的文件可能还没轮到，此刻
+   * {@code paramsByMethod} 里查不到它的形参，当场发边就会漏掉且没有补正。统一挪到这里，
+   * 此时 {@code paramsByMethod} 已完整。
+   */
+  private void bindPendingParamBindings() {
+    for (ParamBinding b : pendingParamBindings) {
+      java.util.List<String> params = paramsByMethod.get(b.calleeSymbol);
+      if (params == null) continue; // 被调方不在项目内（外部方法 / 未声明）→ 无绑定，与原先一致
+      int n = Math.min(b.slotIds.size(), params.size());
+      for (int i = 0; i < n; i++) {
+        String paramId = declId(project, "", params.get(i));
+        writer.addEdge(
+            GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, b.slotIds.get(i), GraphModel.LABEL_VALUE, paramId);
+      }
+    }
+    pendingParamBindings.clear();
+  }
+
   /** 全文件跑完后，把 `local N` 调用点的标签换成其源码局部名（声明的处理可能晚于调用点）。 */
   private void fixupLocalCallNames() {
     for (String[] f : pendingLocalCallNames) {
@@ -549,6 +591,7 @@ public final class GraphExtractor {
   public void emitRelationships() {
     fixupArgSlots();
     fixupLocalCallNames();
+    bindPendingParamBindings();
     for (Map.Entry<String, String> entry : createdSymbolLabel.entrySet()) {
       String symbol = entry.getKey();
       String label = entry.getValue();
@@ -1362,6 +1405,7 @@ public final class GraphExtractor {
 
     emitReferenceValues(file, node);
     emitLiteralIfAny(file, node); // 字面量是树里的节点(非 occurrence)，单独建 LITERAL 节点
+    emitThisIfAny(file, node); // `this` 同样没有 occurrence，单独建节点（否则 f(this) 的实参槽没有值可连）
     emitOperatorIfAny(file, node); // 运算符节点：只入 FLOWS，不入 NEXT（见该方法注释）
   }
 
@@ -1377,6 +1421,41 @@ public final class GraphExtractor {
       default -> {}
     }
     return false;
+  }
+
+  /**
+   * 若当前节点是 {@code this} 表达式，为之建 Value 节点（kind=LOCAL_VAR、name="this"）。
+   *
+   * <p><b>为什么必须单独建</b>：Kotlin 的 {@code this} **没有 occurrence**。真实树里它是
+   * {@code THIS_EXPRESSION → REFERENCE_EXPRESSION → this}，三层全都不带 occurrence，
+   * 所以它既走不了"按 occurrence 建引用节点"（{@code emitReferenceValues}），也不是字面量
+   * （{@code emitLiteralIfAny} 不认）。于是 {@code f(this)} 这种实参的值解析
+   * （{@link #resultValueRuntimeId} 的两条兜底：{@code firstValueReference} 要 occurrence、
+   * {@code firstLiteralNodeId} 要字面量）**双双落空**，返回 null → 「值 → 实参槽」的 FLOWS
+   * 整条不发（实测 okhttp `Exchange.kt:116` 的 {@code result?.initExchange(this)}）。
+   *
+   * <p>与字面量同一套路：只存在于语法树上的值，就单独建节点并让它进 NEXT 链。
+   * <b>规模很小</b>——Kotlin 的隐式接收者并不会建成 {@code THIS_EXPRESSION}，实测
+   * Exchange.kt 仅 7 个（作实参 4 个）、CallTest.kt 与 Headers.kt 各 0 个，进链对时序拓扑无影响。
+   */
+  private void emitThisIfAny(String file, SyntaxTree.Node node) {
+    if (node == null || node.range == null || !isThisExpressionKind(node.kind)) return;
+    String id = runtimeId(project, file, node.range, GraphModel.VALUE_KIND_LOCAL_VAR);
+    Map<String, Object> props = new LinkedHashMap<>();
+    props.put("name", "this");
+    props.put("symbol", ""); // `this` 没有自己的 SCIP 符号，指代的是所属类实例
+    props.put("file", file);
+    props.put("line", rangeLine(node));
+    props.put("col", rangeCol(node));
+    props.put("colEnd", rangeColEnd(node));
+    props.put("kind", GraphModel.VALUE_KIND_LOCAL_VAR);
+    props.put("access", "read");
+    writer.addNode(GraphModel.LABEL_VALUE, id, props);
+    appendChainEvent(file, id, GraphModel.LABEL_VALUE, rangeLine(node)); // 顺序 NEXT
+  }
+
+  private static boolean isThisExpressionKind(String k) {
+    return k != null && "THIS_EXPRESSION".equals(NodeKind.canonical(k));
   }
 
   /** 若当前节点是字面量，为之建 LITERAL Value 节点：真实文本为名、入 NEXT 链、挂 LEADS_TO、可 CONTROLS。 */
@@ -2098,6 +2177,12 @@ public final class GraphExtractor {
     // 运算符表达式的值 = 它的运算符节点（各操作数汇聚于此）。
     String opId = operatorNodeId(file, subtree);
     if (opId != null) { result.add(opId); return result; }
+    // `this` 表达式的值 = 它自己的值节点（`this` 没有 occurrence，节点由 emitThisIfAny 建）。
+    // 不认它的话，`f(this)` 的实参取值两条兜底全落空 → 实参槽拿不到「值 → 槽」的 FLOWS。
+    if (isThisExpressionKind(subtree.kind) && subtree.range != null) {
+      result.add(runtimeId(project, file, subtree.range, GraphModel.VALUE_KIND_LOCAL_VAR));
+      return result;
+    }
     // 调用表达式的值 = 它的返回值槽 CALLED_RETURN。
     if (isInvocationKind(subtree.kind) && subtree.range != null) {
       result.add(runtimeId(project, file, callSiteOccurrenceRange(subtree), GraphModel.VALUE_KIND_CALLED_RETURN));
@@ -2430,16 +2515,10 @@ public final class GraphExtractor {
     if (!slotByArgNode.isEmpty()) pendingArgSlots.add(slotByArgNode);
 
     // Cross-method param binding: arg slot i → callee's i-th parameter declaration.
-    if (symbols.containsKey(symbol)) {
-      java.util.List<String> params = paramsByMethod.get(symbol);
-      if (params != null) {
-        int n = Math.min(calledParamIds.size(), params.size());
-        for (int i = 0; i < n; i++) {
-          String paramId = declId(project, "", params.get(i));
-          writer.addEdge(
-              GraphModel.REL_FLOWS, GraphModel.LABEL_VALUE, calledParamIds.get(i), GraphModel.LABEL_VALUE, paramId);
-        }
-      }
+    // 不在当场发边：此刻被调方的文件可能还没被处理，paramsByMethod 里没有它，发了就漏且之后不补。
+    // 统一记下来，等 emitRelationships() 里 paramsByMethod 完整后再发（见 bindPendingParamBindings）。
+    if (!calledParamIds.isEmpty()) {
+      pendingParamBindings.add(new ParamBinding(symbol, java.util.List.copyOf(calledParamIds)));
     }
 
     // Call result (calledReturn) → flows into the assignment LHS when this call is the RHS.

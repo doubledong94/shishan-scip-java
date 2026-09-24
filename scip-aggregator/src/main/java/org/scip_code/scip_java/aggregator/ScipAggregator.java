@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -70,7 +71,17 @@ public class ScipAggregator {
   private final Map<String, SymbolInformation> collectedSymbols = new HashMap<>();
   /** 文件相对路径 -> 源码文本，供字面量节点按 range 取真实文本。 */
   private final Map<String, String> sourceByPath = new HashMap<>();
-  private final Map<String, SyntaxTree.Node> mergedTreeNodes = new HashMap<>();
+  /**
+   * 文件相对路径 → 该文件的语法树。
+   *
+   * <p>**必须有序**（TreeMap，按路径排序）。提取器的跨文件解析是**顺序相关**的：
+   * {@code paramsByMethod}/{@code returnsByMethod} 在处理到被调方声明所在文件时才填充，
+   * 而调用点的「槽 → 被调形参」绑定边（{@code GraphExtractor} 的跨方法传参绑定）只在
+   * 被调方已解析时才会发出，且**没有后置补正**。用 HashMap 时迭代顺序随 hash 任意变化，
+   * 同一份源码会跑出不同的图（实测：Exchange.kt 的 38 个 CALLED_PARAM 全部没有出 FLOWS，
+   * 而 CallTest.kt 的有）。排序后至少是确定的、可复现的。
+   */
+  private final Map<String, SyntaxTree.Node> mergedTreeNodes = new TreeMap<>();
 
   public ScipAggregator(ScipWriter writer, ScipAggregatorOptions options) {
     this.writer = writer;

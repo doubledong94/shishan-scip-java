@@ -37,10 +37,26 @@ public final class Neo4jGraphWriter implements GraphSink {
     GraphModel.LABEL_CONDITION,
   };
 
+  private static final java.util.logging.Logger LOG =
+      java.util.logging.Logger.getLogger(Neo4jGraphWriter.class.getName());
+
   private final Driver driver;
   private final SessionConfig sessionConfig;
   private final String project;
   private final int batchSize;
+
+  /** 已真正入库的节点 id（{@link #flushNodes()} 写入时登记），用于判断边的两端是否已就绪。 */
+  private final java.util.Set<String> writtenNodeIds = new java.util.HashSet<>();
+
+  /**
+   * 端点还没入库、被挂起等待重试的边。
+   *
+   * <p>为什么需要：边的端点节点可能是**在边之后**才入队的（典型是 {@code beginInvocation}
+   * 在"进入调用"时就发了「实参值 → CALLED_PARAM 槽」的 FLOWS，而实参自带的字面量节点要等
+   * walk 进实参子树才建）。{@link #flushEdges()} 里 {@code MATCH (a {id:r.from})} 落空时
+   * 那一行**不会报错、只是静默不产生边**（CREATE 语义），于是这些边被无声吞掉。
+   */
+  private final java.util.List<EdgeRow> deferredEdges = new java.util.ArrayList<>();
 
   private static final class NodeRow {
     final String label;
@@ -116,6 +132,8 @@ public final class Neo4jGraphWriter implements GraphSink {
               Map.of("project", project, "chunk", chunk));
       deleted = result > 0 ? result : 0;
     } while (deleted >= chunk);
+    // 库里清空了，已入库节点 id 的记录也要跟着作废，否则后续边的"两端是否就绪"判断会失真。
+    writtenNodeIds.clear();
   }
 
   /** Creates idempotent unique indexes for the node ids of every label. */
@@ -164,7 +182,16 @@ public final class Neo4jGraphWriter implements GraphSink {
   @Override
   public void flush() {
     flushNodes();
+    // flushEdges 内部会先 flushNodes 再按"两端是否已入库"分流，所以此刻所有节点都已入队；
+    // 分流后仍留在 deferredEdges 的，是端点压根没被创建过的边 —— 只能丢弃，但必须留痕。
     flushEdges();
+    if (!deferredEdges.isEmpty()) {
+      EdgeRow first = deferredEdges.get(0);
+      LOG.warning(
+          "丢弃 " + deferredEdges.size() + " 条端点不在图中的边（端点从未被创建，非晚入队）："
+              + first.type + " " + first.fromId + " -> " + first.toId);
+      deferredEdges.clear();
+    }
   }
 
   @Override
@@ -196,20 +223,38 @@ public final class Neo4jGraphWriter implements GraphSink {
         run(
             "UNWIND $rows AS r MERGE (n:" + label + " {" + PROP_ID + ": r.id}) SET n += r",
             Map.of("rows", data));
+        for (Map<String, Object> row : data) {
+          writtenNodeIds.add(String.valueOf(row.get(PROP_ID)));
+        }
       }
     }
     pendingNodes.clear();
   }
 
   private void flushEdges() {
-    if (pendingEdges.isEmpty()) return;
-    // 关键：边用 MATCH(a{id})/MATCH(b{id}) 建，若端点还留在 pendingNodes 未入库，该边会被静默丢弃
-    // （正是方法有节点、却没 Method-[:ROOT]->根条件/LEADS_TO 边的原因）。写边前先刷光全部待写节点，
-    // 保证任意边的两端在写库时都已存在。
+    // 本次要处理的边 = 上次挂起的 + 新积攒的。
+    List<EdgeRow> work = new ArrayList<>(deferredEdges.size() + pendingEdges.size());
+    work.addAll(deferredEdges);
+    work.addAll(pendingEdges);
+    deferredEdges.clear();
+    pendingEdges.clear();
+    if (work.isEmpty()) return;
+    // 关键：边用 MATCH(a{id})/MATCH(b{id}) 建，若端点不在库里，该行不报错、只是**静默不产生边**
+    // （正是"方法有节点、却没 Method-[:ROOT]->根条件/LEADS_TO 边"的原因）。先把待写节点刷光，
+    // 再只写"两端都已入库"的边；端点尚未入队的边**挂起重试**，而不是在这一刻被无声吞掉。
     flushNodes();
+    List<EdgeRow> ready = new ArrayList<>(work.size());
+    for (EdgeRow row : work) {
+      if (writtenNodeIds.contains(row.fromId) && writtenNodeIds.contains(row.toId)) {
+        ready.add(row);
+      } else {
+        deferredEdges.add(row); // 目标节点后于边创建 → 等后续批次或收尾重试
+      }
+    }
+    if (ready.isEmpty()) return;
     // Group by (type, fromLabel, toLabel).
     Map<String, List<EdgeRow>> byType = new LinkedHashMap<>();
-    for (EdgeRow row : pendingEdges) {
+    for (EdgeRow row : ready) {
       byType.computeIfAbsent(
               key(row), k -> new ArrayList<>())
           .add(row);
@@ -245,7 +290,7 @@ public final class Neo4jGraphWriter implements GraphSink {
         run(query, Map.of("rows", data));
       }
     }
-    pendingEdges.clear();
+    // pendingEdges 已在方法开头清空：本方法是一次"整体重试"，未就绪的边进 deferredEdges 而非留在这里。
   }
 
   private static String key(EdgeRow row) {
