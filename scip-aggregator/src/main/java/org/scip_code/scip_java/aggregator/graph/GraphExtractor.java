@@ -116,6 +116,15 @@ public final class GraphExtractor {
   private final Map<String, String> localClassBaseSymbol = new LinkedHashMap<>();
   /** 对象字面量站点 `file#line:col` → 该处 Value(匿名实例) id。 */
   private final Map<String, String> objectLiteralSiteByPos = new LinkedHashMap<>();
+  /**
+   * Java 匿名类：Class id → 该匿名类**构造点的 CALLED_RETURN 值** id →
+   * `(:Value)-[:DEFINES]->(:Class)`。
+   *
+   * <p>Kotlin 的站点端是对象字面量的 LITERAL 节点、可按位置配对；javac 的 `new Foo() {…}` 走的是
+   * **构造调用**（NEW_CLASS，`isInvocationKind` 认它），站点端是它的 CALLED_RETURN 槽，位置也对不上
+   * 类体的 range——所以直接按"类体节点的父节点就是 NEW_CLASS"这条父子关系记下来，不靠位置配对。
+   */
+  private final Map<String, String> newClassSiteByClass = new LinkedHashMap<>();
   /** 局部类型声明 `file#line:col` → Class id（与上一张表按位置配对）。 */
   private final Map<String, String> localClassByPos = new LinkedHashMap<>();
   /** 局部方法 id → 形参 Value id 列表 → `(:Method)-[:HAS_PARAM]->(:Value)`。 */
@@ -699,8 +708,9 @@ public final class GraphExtractor {
    *
    * <ol>
    *   <li>{@code (:Class)-[:DEFINES]->(:Method|:Field)} —— 局部类定义它的成员（此前整类跳过 local）。
-   *   <li>{@code (:Value)-[:DEFINES]->(:Class)} —— 对象字面量站点定义匿名类。**这条是"从搜到的函数
-   *       走进匿名类"的唯一入口**：那个匿名实例的 Value 节点本身就在外层函数的 NEXT 链上。
+   *   <li>{@code (:Value)-[:DEFINES]->(:Class)} —— 站点定义匿名类。**这条是"从搜到的函数走进匿名类"
+   *       的唯一入口**：站点那个 Value 本身就在外层函数的 NEXT 链上。站点端两种：Kotlin 的对象字面量
+   *       （LITERAL）、Java 的 {@code new Foo() {…}}（构造点的 CALLED_RETURN）。
    *   <li>{@code (:Class)-[:EXTENDS]->(:Class)} —— 局部类的基类型（从语法树取；SCIP 对 local 符号
    *       不产 relationships，故走不了 emitRelationships 里那条常规循环）。
    *   <li>{@code (:Method)-[:HAS_PARAM]->(:Value)} —— 局部方法的形参。
@@ -722,6 +732,14 @@ public final class GraphExtractor {
           GraphModel.REL_DEFINES,
           GraphModel.LABEL_VALUE, site.getValue(),
           GraphModel.LABEL_CLASS, classId);
+    }
+    // 2b) Java 匿名类：构造点的 CALLED_RETURN 值 → 匿名类（与 Kotlin 的"站点 → 类"同一形态，
+    //     只是站点端是构造调用而不是对象字面量）。
+    for (Map.Entry<String, String> e : newClassSiteByClass.entrySet()) {
+      writer.addEdge(
+          GraphModel.REL_DEFINES,
+          GraphModel.LABEL_VALUE, e.getValue(),
+          GraphModel.LABEL_CLASS, e.getKey());
     }
     // 3) 局部类 → 基类型。目标必须是本项目内**真建过**的 Class 节点（createdSymbolLabel 由全部文件
     //    在 emitRelationships 之前填满）；查不到就跳过，不为基类型补 external 占位节点。
@@ -2197,6 +2215,15 @@ public final class GraphExtractor {
       // 已知代价：**具名局部类**（`class X : Y {…}`，无对象字面量 → 无站点边）因此不可达，
       // 见 doc/EDGE_TODO.md §2.4。
       localClassByPos.put(posKey(file, rangeLine(def), rangeCol(def)), id);
+      // Java 匿名类：类体的父节点就是构造点（NEW_CLASS）。站点端取该构造点的 CALLED_RETURN 槽
+      // （与 enterInvocation 建它时用的是同一个 runtimeId 公式，故 id 必然对得上）。
+      if (parent != null && parent.kind != null && isKind(parent.kind, NodeKind.NEW_CLASS)
+          && parent.range != null) {
+        newClassSiteByClass.put(
+            id,
+            runtimeId(
+                project, file, callSiteOccurrenceRange(parent), GraphModel.VALUE_KIND_CALLED_RETURN));
+      }
       String base = findBaseTypeSymbol(node, parent);
       if (base != null) localClassBaseSymbol.put(id, base);
     } else if (ScipSymbols.isLocal(symbol)

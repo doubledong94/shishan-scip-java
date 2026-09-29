@@ -202,9 +202,17 @@ final class ScipVisitor extends TreePathScanner<Void, Void> {
 
   private void resolveClassTree(ClassTree node, TreePath treePath) {
     Element sym = trees.getElement(treePath);
-    if (sym != null && sym.getSimpleName().length() > 0) {
+    if (sym == null) return;
+    if (sym.getSimpleName().length() > 0) {
       emitDefinition(sym, node, sym.getSimpleName(), CompilerRange.FROM_POINT_WITH_TEXT_SEARCH);
+      return;
     }
+    // 匿名类（`new Foo() { … }` 的类体）：simpleName 为空，**此前整类跳过**，于是匿名类本身没有
+    // 符号、建不出节点，它的成员（方法/字段）也就没有归属、从图上进不去（`codeorder` 等按函数
+    // 限域的搜索进不到 Java 匿名类里）。这里补一条定义 occurrence。
+    // 没有名字可用于文本搜索定位，故 range 取**节点自身跨度**：computeRange 在 name == null 时
+    // 跳过全部名字相关分支，直接 lineMapRange(start, end)。
+    emitDefinition(sym, node, null, CompilerRange.FROM_START_TO_END);
   }
 
   private void resolveTypeParameterTree(TypeParameterTree node, TreePath treePath) {
@@ -327,10 +335,12 @@ final class ScipVisitor extends TreePathScanner<Void, Void> {
     String symbol = scipSymbol(sym);
     if (symbol.isEmpty()) return;
 
+    // 匿名类没有 simpleName（Kotlin 侧由编译器给出 `<anonymous>` 这个名字，Java 侧没有）。
+    // 留空会让下游只能拿 `local N` 兜底、把节点显示成裸数字，故统一成 `<anonymous>`。
+    String displayName = sym.getSimpleName().toString();
+    if (displayName.isEmpty()) displayName = "<anonymous>";
     SymbolInformation.Builder builder =
-        SymbolInformation.newBuilder()
-            .setSymbol(symbol)
-            .setDisplayName(sym.getSimpleName().toString());
+        SymbolInformation.newBuilder().setSymbol(symbol).setDisplayName(displayName);
 
     String signatureText = signatureFormatter.format(sym, tree);
     if (!signatureText.isEmpty()) {

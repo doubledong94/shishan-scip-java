@@ -97,7 +97,10 @@ final class ScipJavaSignatureFormatter {
       case INTERFACE -> printKeyword(s, "interface");
       default -> {}
     }
-    s.append(sym.getSimpleName());
+    // 匿名类（`new Foo() {…}`）的 simpleName 是空串：直接 append 会得到 `class  implements Callback`
+    // 这样的双空格。与索引侧 displayName 一致地写成 `<anonymous>`（Kotlin 侧编译器给的就是这个名字）。
+    String simpleName = sym.getSimpleName().toString();
+    s.append(simpleName.isEmpty() ? "<anonymous>" : simpleName);
 
     List<? extends TypeParameterElement> typeParameters = sym.getTypeParameters();
     if (!typeParameters.isEmpty()) {
