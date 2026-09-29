@@ -37,7 +37,7 @@ import org.scip_code.scip_java.shared.SyntaxTree;
  *       {@code runtimeKey = key(structure;sentence;index)} model.
  * </ul>
  *
- * <p>Edges: declarations wired by {@code DECLARES}/{@code HAS_PARAM} (SCIP symbol hierarchy) and
+ * <p>Edges: declarations wired by {@code DEFINES}/{@code HAS_PARAM} (SCIP symbol hierarchy) and
  * {@code EXTENDS}/{@code OVERRIDES}; runtime layer wired by {@code FLOWS} (assignment, last-write,
  * argument passing, return), {@code CONTROLS} (value guards a branch), {@code REF} (receiver
  * reaches a call), {@code ROOT}/{@code SUB}/{@code ELSE}/{@code LEADS_TO} (branches; {@code
@@ -73,10 +73,53 @@ public final class GraphExtractor {
   // this set is a dependency / unknown symbol → a placeholder Method node is materialised for it in
   // emitRelationships(), so every call site still expands to at least one searchable node.
   private final java.util.Set<String> inProjectMethodIds = new java.util.HashSet<>();
+  /**
+   * 由 {@link #createDeclaration} 真正建过 Method 节点的 id（含局部方法：匿名对象成员/局部函数）。
+   *
+   * <p>与 {@link #inProjectMethodIds} 的区别：后者只在 pushMethodScope 里对**全局符号**方法登记；
+   * 局部方法（`local N`）的节点由 createDeclaration 建，只有这里知道。emitExternalMethodTargets
+   * 用它判断"局部符号的 CALLS 目标到底是不是一个方法"——`val f = { … }; f()` 这类调用的是局部
+   * **变量**，符号同为 `local N`，但没有 Method 节点，不该发 CALLS。
+   */
+  private final java.util.Set<String> createdMethodIds = new java.util.HashSet<>();
   private final java.util.Map<String, String> callTargetSymbols = new java.util.HashMap<>();
   // Collect CALLS (callId, targetId) and emit them at the end (emitExternalMethodTargets), AFTER
   // any placeholder Method targets are queued, so batch flushes never write an edge to a missing node.
   private final java.util.List<java.util.List<String>> deferredCalls = new java.util.ArrayList<>();
+  /** {@link #deferredCalls} 里目标为局部符号的 targetId，收尾时需按 createdMethodIds 复核。 */
+  private final java.util.Set<String> localCallTargets = new java.util.HashSet<>();
+
+  // ---------------------------------------------------------------------------
+  // 匿名对象 / 局部类的接线（`local N`）
+  //
+  // 局部符号是 **per-file 的扁平编号**（`local 18`），父子关系**不在符号里**：
+  // `ownerOf("local 18")` 恒为 null，SCIP 对 local 符号也不产 `relationships`。所以局部类型的
+  // 归属与基类型**只能从语法树拿**——下面这些栈/表都是"walk 时收集、emitRelationships 收尾统一发"。
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 当前 walk 路径上的**声明作用域**栈：每层是 {@code {declId, label}}，label ∈ Class|Method。
+   *
+   * <p>类型与方法**必须同栈交错**，否则归属会错：匿名对象若在方法体里，其真实作用域链是
+   * {@code 匿名类 ⊂ 方法 m ⊂ 外层类 C}；只压类型的话最近一跳会跳到 C（"类 C 定义了匿名类"），
+   * 丢掉更精确的 m。同栈后"最近的非自身层"就是正确的外层作用域。
+   *
+   * <p>为什么用栈而不是只看 parent：局部类的声明节点与其成员之间隔着一层 CLASS_BODY
+   * （`OBJECT_LITERAL → { 关键字, IdentifierType(def), 类型引用, CLASS_BODY → { FUN, … } }`），
+   * 一层 parent 拿不到。enter 压、exit 弹，类型层用谓词 {@link #isTypeDefContainer} + parent 判定、
+   * 方法层用 {@code isMethodKind} 判定，两者互斥（同一节点不可能既是又不是），故深度严格平衡。
+   */
+  private final Deque<String[]> scopeStack = new ArrayDeque<>();
+  /** 局部成员（Method/Field）id → {owner 声明作用域 declId, 自身 label} → `(:Class)-[:DEFINES]->(成员)`。 */
+  private final Map<String, String[]> localMemberOwner = new LinkedHashMap<>();
+  /** 局部类型 Class id → 基类型**符号** → `(:Class)-[:EXTENDS]->(:Class)`（收尾再验目标节点存在）。 */
+  private final Map<String, String> localClassBaseSymbol = new LinkedHashMap<>();
+  /** 对象字面量站点 `file#line:col` → 该处 Value(匿名实例) id。 */
+  private final Map<String, String> objectLiteralSiteByPos = new LinkedHashMap<>();
+  /** 局部类型声明 `file#line:col` → Class id（与上一张表按位置配对）。 */
+  private final Map<String, String> localClassByPos = new LinkedHashMap<>();
+  /** 局部方法 id → 形参 Value id 列表 → `(:Method)-[:HAS_PARAM]->(:Value)`。 */
+  private final Map<String, java.util.List<String>> localMethodParams = new LinkedHashMap<>();
 
   // 每个方法压一个"隐式体块"承载其方法体内的链（见 pushMethodScope），与 methodSymbols 平行。
   // 不再物化 kind=METHOD 的"根条件"假节点、不建 ROOT 边：那个节点没有自己的语义（无守卫值、
@@ -134,7 +177,7 @@ public final class GraphExtractor {
    * <p>为什么必须延后：`paramsByMethod` 只在处理到**被调方声明所在文件**时才填充，而文件处理顺序
    * 不定（聚合器按路径排序后仍然与被调方顺序无关）。原先在调用点当场发这条边、`paramsByMethod`
    * 里还没有就走了，**之后再无补正** —— 实测 Exchange.kt 的 38 个 CALLED_PARAM 全部没有出 FLOWS，
-   * 而 CallTest.kt 的有。改成与 `HAS_PARAM`/`DECLARES` 同样的收尾统一发。
+   * 而 CallTest.kt 的有。改成与 `HAS_PARAM`/`DEFINES` 同样的收尾统一发。
    */
   private final java.util.List<ParamBinding> pendingParamBindings = new java.util.ArrayList<>();
   // Local-symbol 调用点的标签后置补正：enterInvocation 时 localNamesByFile 可能还没处理到该 local 的声明
@@ -471,7 +514,7 @@ public final class GraphExtractor {
     walk(file, root, null, -1);
   }
 
-  /** Emits declaration-relationship edges ({@code DECLARES}/{@code HAS_PARAM}/{@code EXTENDS}/{@code OVERRIDES}). */
+  /** Emits definition edges ({@code DEFINES}/{@code HAS_PARAM}/{@code EXTENDS}/{@code OVERRIDES}). */
     /**
    * 被调函数的按序形参名。优先项目内记录（paramsByMethod，成员本身是形参符号）；外部方法在
    * collectedSymbols 里有签名文档（编译期已知），解析签名 `(a: T, b: U)` 取形参名，不退回 "#N"。
@@ -605,14 +648,20 @@ public final class GraphExtractor {
             GraphModel.REL_HAS_PARAM, GraphModel.LABEL_METHOD, ownerId, GraphModel.LABEL_VALUE, memberId);
       } else {
         writer.addEdge(
-            GraphModel.REL_DECLARES, GraphModel.LABEL_CLASS, ownerId, label, memberId);
+            GraphModel.REL_DEFINES, GraphModel.LABEL_CLASS, ownerId, label, memberId);
       }
     }
 
     for (Map.Entry<String, SymbolInformation> entry : symbols.entrySet()) {
+      // collectedSymbols 里局部符号的键是**复合键**（`文件+\0+符号`，见 ScipSymbols.localKey）：
+      // 直接当符号用会拼出含 NUL 的畸形 id，MATCH 落空、边被**静默丢弃**（实测这样丢了 1042 条
+      // OVERRIDES/EXTENDS —— 匿名对象/局部类的「覆写」「继承」正是这批）。这里拆回 (file, symbol)，
+      // 用带 file 的 declId 就能命中 createDeclaration 建的那批局部节点，于是这些边都能正确建出。
       String sourceSymbol = entry.getKey();
+      String sourceFile = ScipSymbols.localKeyFile(sourceSymbol);
+      sourceSymbol = ScipSymbols.localKeySymbol(sourceSymbol);
       SymbolInformation info = entry.getValue();
-      String sourceId = declId(project, "", sourceSymbol);
+      String sourceId = declId(project, sourceFile, sourceSymbol);
       for (org.scip_code.scip.Relationship rel : info.getRelationshipsList()) {
         if (!rel.getIsImplementation()) continue;
         String targetSymbol = rel.getSymbol();
@@ -633,7 +682,66 @@ public final class GraphExtractor {
       }
     }
     emitOrderRelationships();
+    emitLocalTypeLinks();
     emitExternalMethodTargets();
+  }
+
+  /**
+   * 匿名对象 / 局部类（`local N`）的接线收尾。
+   *
+   * <p>全部在 {@link #emitRelationships()} 里发（而不是 walk 当场发），原因与 CALLS 一致：两端节点可能
+   * **后于边**入队，walk 途中发的边会被批刷静默吞掉；也便于延迟到"所有文件都已抽完、声明节点全已建好"
+   * 时再校验目标存在。
+   *
+   * <p>发四类边（**故意不含**"外层容器定义该局部类型"的归属边 {@code (:Method|:Class)-[:DEFINES]->(:Class)}：
+   * 那会让同一个边名既表示"容器→成员"又表示"容器→被定义者"，方向语义翻转、光看边类型读不出来。
+   * 代价是具名局部类不可达，见 {@code doc/EDGE_TODO.md} §2.4）：
+   *
+   * <ol>
+   *   <li>{@code (:Class)-[:DEFINES]->(:Method|:Field)} —— 局部类定义它的成员（此前整类跳过 local）。
+   *   <li>{@code (:Value)-[:DEFINES]->(:Class)} —— 对象字面量站点定义匿名类。**这条是"从搜到的函数
+   *       走进匿名类"的唯一入口**：那个匿名实例的 Value 节点本身就在外层函数的 NEXT 链上。
+   *   <li>{@code (:Class)-[:EXTENDS]->(:Class)} —— 局部类的基类型（从语法树取；SCIP 对 local 符号
+   *       不产 relationships，故走不了 emitRelationships 里那条常规循环）。
+   *   <li>{@code (:Method)-[:HAS_PARAM]->(:Value)} —— 局部方法的形参。
+   * </ol>
+   */
+  private void emitLocalTypeLinks() {
+    // 1) 局部类 → 其成员
+    for (Map.Entry<String, String[]> e : localMemberOwner.entrySet()) {
+      writer.addEdge(
+          GraphModel.REL_DEFINES,
+          GraphModel.LABEL_CLASS, e.getValue()[0],
+          e.getValue()[1], e.getKey());
+    }
+    // 2) 对象字面量站点 → 匿名类（按声明位置配对；配对不上说明该处没有局部的类声明，跳过）
+    for (Map.Entry<String, String> site : objectLiteralSiteByPos.entrySet()) {
+      String classId = localClassByPos.get(site.getKey());
+      if (classId == null) continue;
+      writer.addEdge(
+          GraphModel.REL_DEFINES,
+          GraphModel.LABEL_VALUE, site.getValue(),
+          GraphModel.LABEL_CLASS, classId);
+    }
+    // 3) 局部类 → 基类型。目标必须是本项目内**真建过**的 Class 节点（createdSymbolLabel 由全部文件
+    //    在 emitRelationships 之前填满）；查不到就跳过，不为基类型补 external 占位节点。
+    for (Map.Entry<String, String> e : localClassBaseSymbol.entrySet()) {
+      String sym = e.getValue();
+      if (!GraphModel.LABEL_CLASS.equals(createdSymbolLabel.get(sym))) continue;
+      writer.addEdge(
+          GraphModel.REL_EXTENDS,
+          GraphModel.LABEL_CLASS, e.getKey(),
+          GraphModel.LABEL_CLASS, declId(project, "", sym));
+    }
+    // 4) 局部方法 → 形参
+    for (Map.Entry<String, java.util.List<String>> e : localMethodParams.entrySet()) {
+      for (String paramId : e.getValue()) {
+        writer.addEdge(
+            GraphModel.REL_HAS_PARAM,
+            GraphModel.LABEL_METHOD, e.getKey(),
+            GraphModel.LABEL_VALUE, paramId);
+      }
+    }
   }
 
   /**
@@ -658,6 +766,11 @@ public final class GraphExtractor {
     // 2) 再统一补发所有 CALLS 边。flush() 会先在 pendingNodes 里写占位/项目内 Method 节点、
     //    后写这些边，故 MATCH 目标必然存在。
     for (java.util.List<String> c : deferredCalls) {
+      // 局部符号的 CALLS 目标复核：局部符号（`local N`）也可能是一个**局部变量**（lambda 值、
+      // 函数引用 `val f = { … }; f()`），此时 declId 指向的是 Value 节点而非 Method 节点。只有
+      // createDeclaration 真建过 Method 节点（createdMethodIds）才发 CALLS，否则这条边会在写库时
+      // 因 `MATCH (b:Method {id})` 落空而被静默丢弃（"端点不在图中"告警）。
+      if (localCallTargets.contains(c.get(1)) && !createdMethodIds.contains(c.get(1))) continue;
       writer.addEdge(
           GraphModel.REL_CALLS, GraphModel.LABEL_CALLED_METHOD, c.get(0), GraphModel.LABEL_METHOD, c.get(1));
     }
@@ -723,7 +836,7 @@ public final class GraphExtractor {
         }
       }
     }
-    exit(file, node);
+    exit(file, node, parent);
   }
 
   /**
@@ -1380,6 +1493,15 @@ public final class GraphExtractor {
 
     SyntaxTree.OccurrenceData def = definition(node);
     if (def != null) createDeclaration(file, node, def, parent);
+    // 类型声明容器压栈（见 isTypeDefContainer）。只压**最外层**容器：若父节点已是容器
+    // （`object : X {…}` 里 OBJECT_LITERAL 的子节点 IdentifierType 也"定义了类型"），就把范围
+    // 并到父容器上，避免同一个类型压两次。压栈在 createDeclaration 之后——但注意 def 落在子节点时
+    // 压栈发生在**父容器**的 enter，此时 createDeclaration 还没跑；故 createDeclaration 里取 owner
+    // 必须"跳过自己"（见那里），两种形态才都正确。
+    if (isTypeDefContainer(node) && (parent == null || !isTypeDefContainer(parent))) {
+      scopeStack.push(
+          new String[] {declId(project, file, containerTypeSymbol(node)), GraphModel.LABEL_CLASS});
+    }
 
     if (isAssignment(node)) {
       handleAssignment(file, node);
@@ -1462,8 +1584,14 @@ public final class GraphExtractor {
   private void emitLiteralIfAny(String file, SyntaxTree.Node node) {
     if (node == null || node.range == null || !isLiteralNodeKind(node.kind)) return;
     String id = runtimeId(project, file, node.range, GraphModel.VALUE_KIND_LITERAL);
+    // 对象字面量（`object : X {…}`）是**匿名类的实例**站点，不是普通字面量：
+    //   - 名字不能用 literalText——它的 SCIP range 只覆盖首个字符，取到的是 "o"（"object" 的首字母）；
+    //   - 它的 id/位置要留给收尾的 `(:Value)-[:DEFINES]->(:Class)`（见 emitLocalTypeLinks）。
+    boolean objectLiteral = "OBJECT_LITERAL".equals(NodeKind.canonical(node.kind));
     Map<String, Object> props = new LinkedHashMap<>();
-    props.put("name", literalText(file, node.range)); // 真实源码文本：如 "upgrade"、1300、true
+    props.put(
+        "name",
+        objectLiteral ? "<anonymous>" : literalText(file, node.range)); // 真实源码文本：如 "upgrade"、1300、true
     props.put("symbol", "");
     props.put("file", file);
     props.put("line", rangeLine(node));
@@ -1472,6 +1600,9 @@ public final class GraphExtractor {
     props.put("kind", GraphModel.VALUE_KIND_LITERAL);
     props.put("access", "read");
     writer.addNode(GraphModel.LABEL_VALUE, id, props);
+    if (objectLiteral) {
+      objectLiteralSiteByPos.put(posKey(file, rangeLine(node), rangeCol(node)), id);
+    }
     appendChainEvent(file, id, GraphModel.LABEL_VALUE, rangeLine(node)); // 顺序 NEXT
   }
 
@@ -1635,7 +1766,12 @@ public final class GraphExtractor {
     blockStack.push(b);
   }
 
-  private void exit(String file, SyntaxTree.Node node) {
+  private void exit(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
+    // 类型声明容器出栈：与 enter 那处 push 用同一谓词 + 同一个 parent，节点数据不变故必然同值；
+    // 且此处已在所有子节点 walk 完之后——成员方法（在 CLASS_BODY 里）因此仍能看到容器。
+    if (isTypeDefContainer(node) && (parent == null || !isTypeDefContainer(parent))) {
+      scopeStack.pop();
+    }
     // 后置自增 `x++` 的隐式临时变量写：其**读源**在子节点上（REFERENCE_EXPRESSION → 变量读），
     // 而本节点的 occurrence 在 enter 阶段就进了 emitReferenceValues（早于子节点 walk）。
     // 若那时入链，时序会反成「写 → 变量读」。故暂存到子节点走完、在此入链，得到正确的
@@ -1683,6 +1819,7 @@ public final class GraphExtractor {
       }
       // 方法顶层不压 conds（见 pushMethodScope），故此处不弹。
       if (!methodSymbols.isEmpty()) methodSymbols.pop();
+      scopeStack.pop();
       if (!isolatedStack.isEmpty()) isolatedStack.pop();
     }
     if (node.kind.equals("BLOCK")) {
@@ -1738,11 +1875,18 @@ public final class GraphExtractor {
 
   private void pushMethodScope(String file, SyntaxTree.Node node, SyntaxTree.OccurrenceData def) {
     String symbol = def != null ? def.symbol : "";
-    boolean hasSymbol = def != null && !symbol.isEmpty() && !ScipSymbols.isLocal(symbol);
+    // hasIdentity：能否算出**唯一**的 Method declId。局部符号（`local N`）的 declId 里带 file
+    // （见 declId 的 local 分支），同样唯一 —— 匿名对象成员/局部函数的方法体因此也能挂上
+    // "(:Method)-[:NEXT]->(方法体首事件)" 这条入口边（此前被 hasSymbol 一并排除，导致这些方法
+    // 有体、有内部 NEXT 链，却整条链无头、从任何锚点都遍历不进去）。
+    boolean hasIdentity = def != null && !symbol.isEmpty();
+    // hasGlobalSymbol：能否参与**以裸符号为键**的跨文件绑定表（paramsByMethod / returnsByMethod /
+    // callSites）。局部符号是 per-file 的 `local N`，跨文件必同名，进了这些表会串味，故仍排除。
+    boolean hasGlobalSymbol = hasIdentity && !ScipSymbols.isLocal(symbol);
     // 匿名对象成员/lambda/局部函数：独立方法单元，方法体不进外层函数 NEXT 链。
     boolean isolated = def != null && ScipSymbols.isLocal(def.symbol);
     isolatedStack.push(isolated);
-    if (hasSymbol) {
+    if (hasGlobalSymbol) {
       String id = declId(project, file, symbol);
       SymbolInformation info = symbols.get(symbol);
       Map<String, Object> props = new LinkedHashMap<>();
@@ -1760,8 +1904,15 @@ public final class GraphExtractor {
       writer.addNode(GraphModel.LABEL_METHOD, id, props);
       inProjectMethodIds.add(id);
       methodSymbols.push(symbol);
+      scopeStack.push(new String[] {id, GraphModel.LABEL_METHOD});
     } else {
+      // 局部方法不在此建 Method 节点：同 id 的节点由 createDeclaration 建（带 signature 等更全的属性）。
+      // 只留 identity 用于挂入口边（见下）。
       methodSymbols.push("");
+      // 局部方法同样入作用域栈：它的 declId 与 createDeclaration 算的是同一个（declId 的 local
+      // 分支带 file），供"局部形参找外层方法""局部类找外层作用域"用。
+      scopeStack.push(
+          new String[] {hasIdentity ? declId(project, file, symbol) : "", GraphModel.LABEL_METHOD});
     }
     // 方法体链首 = Method 节点自身：压一个隐式体块，其 startFrom = Method。
     // 方法若有真体 BLOCK，该 BLOCK 进来时接管它（见 enterBlock）；表达式体方法则由它承载到底。
@@ -1771,7 +1922,7 @@ public final class GraphExtractor {
     // 出生即休眠：方法头部的子节点（注解/修饰符/名/形参/返回类型）在方法体之前被 walk 到，
     // 此时不得入链，否则注解里的字面量会抢走"方法体首事件"的位置（见 walk 里激活处）。
     body.active = false;
-    if (hasSymbol) {
+    if (hasIdentity) {
       body.startFrom = new EventRef(declId(project, file, symbol), GraphModel.LABEL_METHOD);
     }
     blockStack.push(body);
@@ -1781,6 +1932,142 @@ public final class GraphExtractor {
       // 独立方法体：出口不回并外层函数块（该方法是独立单元，不在外层执行序中）。
       isolatedBodies.add(body);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 匿名对象 / 局部类：从语法树取归属与基类型
+  // ---------------------------------------------------------------------------
+
+  /**
+   * 本节点自身作为**类型定义**的符号（不是类型定义则 null）。
+   *
+   * <p>只看 syntaxKind，不区分 local/global：栈要同时承载"外层全局类"（匿名对象常作为类的属性初始化器，
+   * 归属是那个全局类）与"外层局部类"。
+   */
+  private static String typeDefSymbol(SyntaxTree.Node node) {
+    if (node == null) return null;
+    SyntaxTree.OccurrenceData def = definition(node);
+    if (def == null || def.symbol == null || def.symbol.isEmpty()) return null;
+    return "IdentifierType".equals(def.syntaxKind) ? def.symbol : null;
+  }
+
+  /** 本节点的**直接子节点**里的类型定义符号（不是则 null）。 */
+  private static String typeDefSymbolInChildren(SyntaxTree.Node node) {
+    if (node == null || node.children == null) return null;
+    for (SyntaxTree.Node c : node.children) {
+      if (c == null || c.kind == null) continue;
+      String s = typeDefSymbol(c);
+      if (s != null) return s;
+    }
+    return null;
+  }
+
+  /**
+   * 该节点是不是"**类型声明的容器**"——它自己定义了类型，或有**直接子节点**定义了类型。
+   *
+   * <p>为什么按容器而不是按定义节点判定入栈范围：Kotlin 的 `object : X { … }` 里，类型的定义
+   * occurrence 挂在 OBJECT_LITERAL 的**子节点**（IdentifierType）上，而成员方法在**兄弟**子树
+   * CLASS_BODY 里。若按定义节点压/弹栈，弹栈发生在 CLASS_BODY 之前，成员就看不到容器了
+   * （实测那样 327 个匿名类一个 Class→成员 边都发不出来）。按容器判定则栈覆盖整棵子树。
+   *
+   * <p>enter 压、exit 弹都用它 + {@code parent} 判定，节点数据不变故必然同值，栈严格对称。
+   */
+  private static boolean isTypeDefContainer(SyntaxTree.Node node) {
+    return typeDefSymbol(node) != null || typeDefSymbolInChildren(node) != null;
+  }
+
+  /** 容器对应的类型符号：优先自身的定义，否则取直接子节点的。 */
+  private static String containerTypeSymbol(SyntaxTree.Node node) {
+    String s = typeDefSymbol(node);
+    return s != null ? s : typeDefSymbolInChildren(node);
+  }
+
+  /** 声明位置的键：`file#line:col`。用于把"对象字面量实例"与"它定义的局部类"按位置配对。 */
+  private static String posKey(String file, int line, int col) {
+    return file + "#" + line + ":" + col;
+  }
+
+  /**
+   * 该节点上某个 occurrence 的符号，若它指向本项目内一个**已知的类/接口/枚举**（类型）。
+   *
+   * <p>只取 role≠DEFINITION 的引用（occ.role != 1），故不会把类型自身那处定义当作"基类型"。
+   * 不按 syntaxKind 过滤——类型引用在两个前端上的 syntaxKind 词表不一致，而"符号能在本项目
+   * `symbols` 里查到且 kind 是类型"已经足够精确。
+   */
+  private String typeSymbolOf(SyntaxTree.Node n) {
+    if (n == null) return null;
+    for (SyntaxTree.OccurrenceData occ : n.occurrences) {
+      if (occ.role == 1 || occ.range == null) continue;
+      String sym = occ.symbol;
+      if (sym == null || sym.isEmpty() || ScipSymbols.isLocal(sym)) continue;
+      if (!looksLikeType(sym)) continue;
+      return sym;
+    }
+    return null;
+  }
+
+  /**
+   * 符号是否像"类型"。
+   *
+   * <p>用 SCIP 描述符的**结构判据**（以 {@code #} 结尾，即 {@code Descriptor.Kind.Type.encode()}），
+   * 而不是 {@code SymbolInformation.getKind()}：实测索引里大量类型的 kind 是未指定值，按 kind 过滤
+   * 会把它们全部漏掉——那样匿名类的 EXTENDS 一条都发不出来（实测就是这么漏的）。
+   * kind 检查作为兜底保留。
+   */
+  private boolean looksLikeType(String sym) {
+    if (sym.endsWith("#")) return true;
+    SymbolInformation info = symbols.get(sym);
+    return info != null && isTypeSymbol(info.getKind());
+  }
+
+  /**
+   * 栈里离栈顶最近、且**不是 {@code selfId}**、declId 非空的那一层——即"外层归属作用域"。
+   *
+   * <p>为什么要跳过自己：类型 def 落在子节点时（Kotlin `object : X {…}`），容器在**父节点** enter
+   * 时就把它自己压进来了，createDeclaration 跑到时候栈顶已经是它自己。
+   */
+  private String[] enclosingScope(String selfId) {
+    for (String[] s : scopeStack) {
+      if (s != null && s[0] != null && !s[0].isEmpty() && !s[0].equals(selfId)) return s;
+    }
+    return null;
+  }
+
+  /** 不进方法体：基类型在声明头部，体里有大量无关类型引用（`override fun f(): Headers` 的 Headers 等）。 */
+  private static boolean isBodyKind(String kind) {
+    return "CLASS_BODY".equals(kind) || "BLOCK".equals(kind);
+  }
+
+  /**
+   * 在子树里按**子节点顺序**找第一个类型引用符号；遇到体节点（CLASS_BODY/BLOCK）整支跳过。
+   *
+   * <p>不能只扫固定两层：Kotlin 的基类型藏得比想象中深——
+   * {@code OBJECT_DECLARATION → SUPER_TYPE_LIST → … → 类型引用 occurrence}，且 def 的发生点所在节点
+   * （kind {@code object}）上还可能混着**别的**定义 occurrence（实测它同时挂着该类与其首个方法的 def）。
+   * 按"声明头部在前、方法体在后"的子节点顺序保证基类型先被命中。
+   */
+  private String scanTypes(SyntaxTree.Node n, int depth) {
+    if (n == null || n.kind == null || depth > 12 || isBodyKind(n.kind)) return null;
+    String s = typeSymbolOf(n);
+    if (s != null) return s;
+    if (n.children == null) return null;
+    for (SyntaxTree.Node c : n.children) {
+      s = scanTypes(c, depth + 1);
+      if (s != null) return s;
+    }
+    return null;
+  }
+
+  /**
+   * 局部类型（匿名对象 / 局部类）的基类型符号——**只能从语法树取**（见类内 scopeStack 注释）。
+   *
+   * <p>先扫声明节点自己（`object : X {…}` 里 X 的引用常与 def 同层），再扫它的一层父节点。
+   * 只扫两层深：方法体在 CLASS_BODY 深处，不会误取方法体里的类型引用。
+   */
+  private String findBaseTypeSymbol(SyntaxTree.Node node, SyntaxTree.Node parent) {
+    String s = scanTypes(node, 0);
+    if (s != null) return s;
+    return scanTypes(parent, 0);
   }
 
   private void createDeclaration(
@@ -1814,6 +2101,10 @@ public final class GraphExtractor {
     if (info != null && info.hasSignatureDocumentation()) {
       props.put("signature", info.getSignatureDocumentation().getText());
     }
+
+    // 泛型类型参数（`fun <T> …` 的 T）在 Kotlin PSI 里也报 IdentifierType，会被误判成类、
+    // 建出只有签名没有边的噪声 Class 节点（实测 okhttp 6 个，name 就是 "T"）。它不是类型声明，跳过。
+    if (parent != null && parent.kind != null && parent.kind.contains("TYPE_PARAMETER")) return;
 
     String label;
     if ("IdentifierType".equals(syntaxKind)) {
@@ -1888,8 +2179,48 @@ public final class GraphExtractor {
     String id = declId(project, file, symbol);
     writer.addNode(label, id, props);
     declarationIds.add(id); // 供 emitReferenceValues 遇到同一 id 的 def occurrence 时去重
+    if (GraphModel.LABEL_METHOD.equals(label)) {
+      // 局部方法的节点只在这里建（pushMethodScope 不建），emitExternalMethodTargets 靠它判断
+      // 局部符号的 CALLS 目标是不是真方法（见 createdMethodIds 字段注释）。
+      createdMethodIds.add(id);
+    }
     if (!ScipSymbols.isLocal(symbol)) {
       createdSymbolLabel.putIfAbsent(symbol, label);
+    }
+
+    // ---- 匿名对象 / 局部类：把归属与关系收集起来，收尾（emitLocalTypeLinks）统一发 ----
+    if (GraphModel.LABEL_CLASS.equals(label) && ScipSymbols.isLocal(symbol)) {
+      // 局部类型自己：声明位置（供与对象字面量实例按位置配对）+ 基类型。
+      // 注意：**不发"外层容器定义该局部类型"的归属边**——那会引入 `Method|Class -[:DEFINES]-> Class`
+      // 这一形态，使同一个边名同时承担"容器→成员"与"容器→被定义者"两种读法（方向语义翻转）。
+      // 已按约定收回：匿名类只由 `(:Value)-[:DEFINES]->(:Class)`（对象字面量站点）接进图。
+      // 已知代价：**具名局部类**（`class X : Y {…}`，无对象字面量 → 无站点边）因此不可达，
+      // 见 doc/EDGE_TODO.md §2.4。
+      localClassByPos.put(posKey(file, rangeLine(def), rangeCol(def)), id);
+      String base = findBaseTypeSymbol(node, parent);
+      if (base != null) localClassBaseSymbol.put(id, base);
+    } else if (ScipSymbols.isLocal(symbol)
+        && (GraphModel.LABEL_METHOD.equals(label) || GraphModel.LABEL_FIELD.equals(label))) {
+      // 局部成员：owner = 最近的外层作用域，**必须跳过自身**——pushMethodScope 在本节点的
+      // enter 开头就把这个方法自己压进去了（它也是 isMethodKind），栈顶即自己；取栈顶会把自己
+      // 当 owner，Class→成员 边一条都发不出来（实测那样 Class hasOut 掉到 1）。
+      String[] owner = enclosingScope(id);
+      if (owner != null) {
+        localMemberOwner.put(id, new String[] {owner[0], label});
+      }
+    } else if (GraphModel.LABEL_VALUE.equals(label)
+        && "IdentifierParameter".equals(syntaxKind)
+        && ScipSymbols.isLocal(symbol)
+        && !isolatedStack.isEmpty()
+        && Boolean.TRUE.equals(isolatedStack.peek())
+        && !scopeStack.isEmpty()
+        && !scopeStack.peek()[0].isEmpty()
+        && GraphModel.LABEL_METHOD.equals(scopeStack.peek()[1])) {
+      // 局部**方法**的形参（`isolatedStack.peek()` 即"外层方法是局部的"）→ 收尾发 HAS_PARAM。
+      // lambda 形参同是 local 符号，但外层方法不是局部的，故不会被收进来（保持原行为）。
+      localMethodParams
+          .computeIfAbsent(scopeStack.peek()[0], k -> new ArrayList<>())
+          .add(id);
     }
   }
 
@@ -2140,6 +2471,13 @@ public final class GraphExtractor {
   }
 
   private String firstValueRuntimeId(String file, SyntaxTree.Node subtree) {
+    // `object : X {…}` 的**值**就是它自己那个 LITERAL 节点（也正是 `(:Value)-[:DEFINES]->(:Class)` 的源端）。
+    // 必须先判它：否则会下沉进类体找"第一个值引用"，拿到的往往是**被捕获的外层变量读**
+    // （实测 `trailers(object : TrailersSource{…})` 的实参取值落到类体里的 `exchange`），
+    // 于是"实参 → 调用槽"的 FLOWS 源成了那个变量，对象字面量自己反而没有 FLOWS（只剩 NEXT）。
+    if (subtree.range != null && "OBJECT_LITERAL".equals(NodeKind.canonical(subtree.kind))) {
+      return runtimeId(project, file, subtree.range, GraphModel.VALUE_KIND_LITERAL);
+    }
     SyntaxTree.OccurrenceData occ = firstValueReference(subtree);
     if (occ != null) {
       String kind = valueKindFor(occ.syntaxKind);
@@ -2435,11 +2773,16 @@ public final class GraphExtractor {
 
     String target = declId(project, file, symbol);
     // CALLS 边后置到 emitRelationships() 再发（先把项目内/占位目标节点都入队，flush 先写节点后写
-    // 边，边决不指向空节点）。本地符号不跨文件，跳过。
-    if (!ScipSymbols.isLocal(symbol)) {
-      deferredCalls.add(java.util.List.of(id, target));
-      callTargetSymbols.put(target, symbol);
-    }
+    // 边，边决不指向空节点）。
+    //
+    // 局部符号（`local N`）**也发**：它曾经被整类跳过（注释写的是"本地符号不跨文件"），但那等于
+    // 断言"跨文件的才需要 CALLS"——匿名对象成员/局部函数**恰恰**是同文件内的调用，跳过就使这些
+    // 方法的调用点永远接不到方法体（实测 34 个 `local N` 调用点 0 条 CALLS）。declId 的 local 分支
+    // 带 file，故不同文件的同名 `local N` id 不同，不会串味；调用点与声明必在同一文件。
+    // 目标是否真的是"方法"（而非被调用的局部变量）由 emitExternalMethodTargets 按 createdMethodIds 复核。
+    deferredCalls.add(java.util.List.of(id, target));
+    callTargetSymbols.put(target, symbol);
+    if (ScipSymbols.isLocal(symbol)) localCallTargets.add(target);
 
     // 调用点(以及其 Value 数据作用域)经 NEXT 链被其条件/方法根遍历到，不再用 LEADS_TO 逐节点锚定。
 
@@ -3316,7 +3659,7 @@ public final class GraphExtractor {
   /** Look up a symbol's {@link SymbolInformation}. 局部符号（"local N"）每文件各自编号、跨文件
    *  会重号，须按 (文件相对路径, 符号) 区分；非局部符号全局唯一，直接按符号查。 */
   private SymbolInformation infoOf(String file, String symbol) {
-    if (ScipSymbols.isLocal(symbol)) return symbols.get(file + "\u0000" + symbol);
+    if (ScipSymbols.isLocal(symbol)) return symbols.get(ScipSymbols.localKey(file, symbol));
     return symbols.get(symbol);
   }
 

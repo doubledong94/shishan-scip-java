@@ -22,8 +22,21 @@ public final class GraphModel {
   public static final String LABEL_CALLED_METHOD = "CalledMethod";
   public static final String LABEL_CONDITION = "Condition";
 
-  // Declaration-layer relationships.
-  public static final String REL_DECLARES = "DECLARES";
+  // Definition relationships.
+  /**
+   * X 定义 Y（"定义者 → 被定义者"）。两种形态共用此名：
+   *
+   * <ul>
+   *   <li>{@code (:Class)-[:DEFINES]->(:Method|:Field)} —— 类定义其成员（原 {@code DECLARES}）。
+   *   <li>{@code (:Class)-[:DEFINES]->(:Class)} —— 嵌套类定义。
+   *   <li>{@code (:Value)-[:DEFINES]->(:Class)} —— 对象字面量站点定义匿名类（跨层：运行层 → 声明层，
+   *       与 {@code CALLS} 同构）。
+   * </ul>
+   *
+   * <p>**不含** {@code (:Method|:Class)-[:DEFINES]->(:Class)}（"外层容器定义该局部类型"）：那会让同一
+   * 边名同时承担"容器→成员"与"容器→被定义者"两种读法，方向语义翻转、光看边类型读不出来，已按约定收回。
+   */
+  public static final String REL_DEFINES = "DEFINES";
   public static final String REL_HAS_PARAM = "HAS_PARAM";
   public static final String REL_EXTENDS = "EXTENDS";
   public static final String REL_IMPLEMENTS = "IMPLEMENTS";

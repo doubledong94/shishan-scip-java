@@ -171,9 +171,9 @@ class GraphExtractorTest {
         hasNode(sink, GraphModel.LABEL_FIELD, "test::pkg/A#f."), "field node");
     assertTrue(
         hasNode(sink, GraphModel.LABEL_VALUE, "test::Foo.java::local 0"), "local var node");
-    assertTrue(hasEdge(sink, GraphModel.REL_DECLARES, "test::pkg/A#", "test::pkg/A#m()."));
-    assertTrue(hasEdge(sink, GraphModel.REL_DECLARES, "test::pkg/A#", "test::pkg/A#a()."));
-    assertTrue(hasEdge(sink, GraphModel.REL_DECLARES, "test::pkg/A#", "test::pkg/A#f."));
+    assertTrue(hasEdge(sink, GraphModel.REL_DEFINES, "test::pkg/A#", "test::pkg/A#m()."));
+    assertTrue(hasEdge(sink, GraphModel.REL_DEFINES, "test::pkg/A#", "test::pkg/A#a()."));
+    assertTrue(hasEdge(sink, GraphModel.REL_DEFINES, "test::pkg/A#", "test::pkg/A#f."));
 
     // Call layer: exactly one CalledMethod, CALLS to a().
     List<Map<String, Object>> calls = nodesOf(sink, GraphModel.LABEL_CALLED_METHOD);
@@ -243,7 +243,7 @@ class GraphExtractorTest {
     assertTrue(hasNode(sink, GraphModel.LABEL_CLASS, "kotest::pkg/Foo#"), "kotlin class");
     assertTrue(hasNode(sink, GraphModel.LABEL_METHOD, "kotest::pkg/Foo#bar()."), "kotlin method");
     assertTrue(
-        hasEdge(sink, GraphModel.REL_DECLARES, "kotest::pkg/Foo#", "kotest::pkg/Foo#bar()."),
+        hasEdge(sink, GraphModel.REL_DEFINES, "kotest::pkg/Foo#", "kotest::pkg/Foo#bar()."),
         "kotlin class declares method");
     assertTrue(
         hasNode(sink, GraphModel.LABEL_VALUE, "kotest::pkg/Foo#bar().(x)"), "kotlin param");

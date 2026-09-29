@@ -17,14 +17,16 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
-import java.util.stream.Stream;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.scip_code.scip.Document;
 import org.scip_code.scip.Index;
 import org.scip_code.scip.Metadata;
@@ -68,8 +70,17 @@ public class ScipAggregator {
   private final ScipWriter writer;
   private final ScipAggregatorOptions options;
   private final List<Struct> mergedTrees = new ArrayList<>();
+  /**
+   * 符号 → SymbolInformation。
+   *
+   * <p><b>只在顺序折叠里被写</b>（{@link #readShardsPure} 返回的产出按分片顺序合并），所以
+   * 用普通 HashMap 也是安全的、且结果可复现。**不要**把它挪回并行段：那样"同号两份
+   * SymbolInformation 谁留下"就随线程调度变化 —— Kotlin expect/actual（okhttp 是多平台工程）
+   * 会让同一符号在多个分片里各带一份、各自的 {@code relationships} 不同，实测反复重索引时
+   * EXTENDS 262→226、OVERRIDES 942→861 地漂（而节点总数、以及由语法树推导的边完全不变）。
+   */
   private final Map<String, SymbolInformation> collectedSymbols = new HashMap<>();
-  /** 文件相对路径 -> 源码文本，供字面量节点按 range 取真实文本。 */
+  /** 文件相对路径 -> 源码文本，供字面量节点按 range 取真实文本。同样只在顺序折叠里写。 */
   private final Map<String, String> sourceByPath = new HashMap<>();
   /**
    * 文件相对路径 → 该文件的语法树。
@@ -114,10 +125,31 @@ public class ScipAggregator {
     writer.emitTyped(metadataIndex());
 
     Map<String, List<String>> inverseReferences = computeInverseReferences(shards, rewriter);
-    Map<String, SymbolInformation> externalCandidates = new ConcurrentHashMap<>();
-    Set<String> definedSymbols = ConcurrentHashMap.newKeySet();
-    shardStream(shards)
-        .forEach(shard -> processShard(shard, rewriter, inverseReferences, externalCandidates, definedSymbols));
+    Map<String, SymbolInformation> externalCandidates = new LinkedHashMap<>();
+    Set<String> definedSymbols = new LinkedHashSet<>();
+    // 并行只做"读分片 + 重写"，**不碰任何共享状态**（见 readShardsPure 的注释）；
+    // 之后按分片顺序折叠进 writer / 符号表 / 源码表 —— 于是 --parallel 与 --no-parallel 等价、
+    // 且每次重索引逐字节可复现。
+    List<ShardOutput> outputs = readShardsPure(shards, rewriter, inverseReferences);
+    for (ShardOutput out : outputs) {
+      for (Index document : out.documents) {
+        writer.emitTyped(document);
+        options.reporter().processedOneItem();
+      }
+      sourceByPath.putAll(out.sources);
+      definedSymbols.addAll(out.defined);
+      for (Map.Entry<String, SymbolInformation> e : out.symbols) {
+        collectedSymbols.put(e.getKey(), e.getValue());
+      }
+    }
+    // external 并入收尾（第二遍）：保持"已定义符号优先于 external"（原来的 put / putIfAbsent 语义），
+    // 且同号多份 external 的取舍也按分片顺序确定。
+    for (ShardOutput out : outputs) {
+      for (Map.Entry<String, SymbolInformation> e : out.externals) {
+        collectedSymbols.putIfAbsent(e.getKey(), e.getValue());
+        externalCandidates.putIfAbsent(e.getKey(), e.getValue());
+      }
+    }
     emitExternalSymbols(externalCandidates, definedSymbols);
     emitMergedTrees(rewriter);
     emitGraph();
@@ -280,44 +312,79 @@ public class ScipAggregator {
         .build();
   }
 
-  private void processShard(
-      Path shardPath,
-      SymbolRewriter rewriter,
-      Map<String, List<String>> inverseReferences,
-      Map<String, SymbolInformation> externalCandidates,
-      Set<String> definedSymbols) {
+  /**
+   * 一个分片在"读取 + 重写"阶段的产出。
+   *
+   * <p>刻意做成**纯数据**：并行阶段只填这些局部对象，不碰 {@link #collectedSymbols} /
+   * {@link #sourceByPath} / {@code writer} 等共享状态，由调用方在之后**按分片顺序**折叠。
+   * 这是把"并行不等于结果漂移"从"靠容器线程安全"升级成"结构上就没有竞态"的关键。
+   */
+  private static final class ShardOutput {
+    /** 该分片每个文档重写后的 Index（按文档顺序），由折叠方按分片顺序 emit，index.scip 才可复现。 */
+    final List<Index> documents = new ArrayList<>();
+    /** (合并键, SymbolInformation)：局部符号的键已按「文件相对路径 + 符号」算好。 */
+    final List<Map.Entry<String, SymbolInformation>> symbols = new ArrayList<>();
+    /** (符号, 该符号的 external SymbolInformation)。 */
+    final List<Map.Entry<String, SymbolInformation>> externals = new ArrayList<>();
+    /** 本分片出现的 文件相对路径 -> 源码文本。 */
+    final Map<String, String> sources = new LinkedHashMap<>();
+    /** 本分片里作为真实文档符号被定义的符号集（供 external 过滤）。 */
+    final Set<String> defined = new LinkedHashSet<>();
+  }
+
+  /**
+   * 并行（{@code --parallel} 是默认，见 {@code ScipAggregatorOptions.parallel()}）读取并重写全部分片，**只产出**：
+   * 不写任何共享状态、不写 writer，因此结果与线程调度无关。
+   *
+   * <p>返回的列表**按传入的分片顺序**（分片已 {@code Collections.sort}）。用
+   * {@code IntStream.range(...)} 而不是 {@code parallelStream().forEach(...)}：前者保留相遇顺序，
+   * 后者不保留。调用方据此顺序折叠，于是 {@code --parallel} 与 {@code --no-parallel} 产出同一份
+   * index.scip 与同一份图。
+   */
+  private List<ShardOutput> readShardsPure(
+      List<Path> shards, SymbolRewriter rewriter, Map<String, List<String>> inverseReferences) {
+    IntStream indices = IntStream.range(0, shards.size());
+    IntStream stream = options.parallel() ? indices.parallel() : indices;
+    return stream
+        .mapToObj(i -> readShard(shards.get(i), rewriter, inverseReferences))
+        .collect(Collectors.toList());
+  }
+
+  /** 读取并重写**一个**分片，返回纯数据产出（见 {@link ShardOutput}）。 */
+  private ShardOutput readShard(
+      Path shardPath, SymbolRewriter rewriter, Map<String, List<String>> inverseReferences) {
+    ShardOutput out = new ShardOutput();
     for (Index shardIndex : readShards(shardPath)) {
       for (Document shard : shardIndex.getDocumentsList()) {
-        if (!shard.getRelativePath().isEmpty()) sourceByPath.put(shard.getRelativePath(), shard.getText());
+        if (!shard.getRelativePath().isEmpty()) {
+          out.sources.put(shard.getRelativePath(), shard.getText());
+        }
         Document rewritten = rewriteDocument(shard, rewriter, inverseReferences);
-        writer.emitTyped(Index.newBuilder().addDocuments(rewritten).build());
-        options.reporter().processedOneItem();
+        out.documents.add(Index.newBuilder().addDocuments(rewritten).build());
         for (SymbolInformation info : rewritten.getSymbolsList()) {
           String symbol = info.getSymbol();
-          if (!symbol.isEmpty()) {
-            definedSymbols.add(symbol);
-            // SCIP 局部符号 "local N" 是每个文件各自编号、跨文件会重号。若全局按 symbol 字符串
-            // 收集，不同文件里"同号不同变量"的 SymbolInformation 会被 map 折叠成最后一个，其
-            // displayName 会污染所有文件里该号的节点（本该是 request 却标成 address）。
-            // 局部符号改用 (文件相对路径, 符号) 复合键，extractor 侧按 file 区分查找。
-            if (ScipSymbols.isLocal(symbol)) {
-              collectedSymbols.put(rewritten.getRelativePath() + " " + symbol, info);
-            } else {
-              collectedSymbols.put(symbol, info);
-            }
-          }
+          if (symbol.isEmpty()) continue;
+          out.defined.add(symbol);
+          // SCIP 局部符号 "local N" 是每个文件各自编号、跨文件会重号。若全局按 symbol 字符串
+          // 收集，不同文件里"同号不同变量"的 SymbolInformation 会被 map 折叠成最后一个，其
+          // displayName 会污染所有文件里该号的节点（本该是 request 却标成 address）。
+          // 局部符号改用 (文件相对路径, 符号) 复合键，extractor 侧按 file 区分查找。
+          String key =
+              ScipSymbols.isLocal(symbol)
+                  ? ScipSymbols.localKey(rewritten.getRelativePath(), symbol)
+                  : symbol;
+          out.symbols.add(Map.entry(key, info));
         }
       }
       for (SymbolInformation info : shardIndex.getExternalSymbolsList()) {
         String rewritten = rewriter.rewrite(info.getSymbol());
         if (rewritten.isEmpty()) continue;
-        SymbolInformation external = rebuildExternal(rewritten, info);
         // 外部符号也并入 collectedSymbols（带签名文档），供 GraphExtractor 对被调外部方法按
         // 签名解析形参名（编译期本就知道外部形参，不应退化成 "#N"）。
-        collectedSymbols.putIfAbsent(rewritten, external);
-        externalCandidates.putIfAbsent(rewritten, external);
+        out.externals.add(Map.entry(rewritten, rebuildExternal(rewritten, info)));
       }
     }
+    return out;
   }
 
   /**
@@ -467,9 +534,6 @@ public class ScipAggregator {
     return symbol.endsWith("java/lang/Object#");
   }
 
-  private Stream<Path> shardStream(List<Path> shards) {
-    return options.parallel() ? shards.parallelStream() : shards.stream();
-  }
 
   private Collection<Index> readShards(Path shardPath) {
     try {
