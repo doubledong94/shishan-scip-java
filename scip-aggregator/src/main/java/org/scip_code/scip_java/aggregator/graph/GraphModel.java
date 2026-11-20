@@ -62,6 +62,17 @@ public final class GraphModel {
    */
   public static final String REL_PARAM_TO_METHOD = "PARAM_TO_METHOD";
   public static final String REL_METHOD_TO_RETURN = "METHOD_TO_RETURN";
+  /**
+   * 调用/返回配对边：被调方法的出口事件 → 本次调用的 {@code CALLED_RETURN} 槽。
+   *
+   * <p>与 {@link #REL_CALLS}（调用点 → 被调方法，进入）成对，构成一条「进入 → 方法体 → 返回」
+   * 的完整调用路径。两端都带同一个 {@code site} 属性（= 调用点的唯一 id，编码 {@code file#line:col}），
+   * 于是可以在 Cypher 25 的量化路径模式里用
+   * {@code STACK PUSH|POP BALANCED site: <边的 site>} 校验「每次进入都配对返回」。
+   *
+   * <p>只有被调方在本项目内、且其方法体确实产出了出口事件时才建此边；外部依赖调用只有 CALLS。
+   */
+  public static final String REL_CALL_RETURN = "CALL_RETURN";
   public static final String REL_FLOWS = "FLOWS";
   public static final String REL_CONTROLS = "CONTROLS";
   public static final String REL_REF = "REF";

@@ -86,6 +86,11 @@ public final class GraphExtractor {
   // Collect CALLS (callId, targetId) and emit them at the end (emitExternalMethodTargets), AFTER
   // any placeholder Method targets are queued, so batch flushes never write an edge to a missing node.
   private final java.util.List<java.util.List<String>> deferredCalls = new java.util.ArrayList<>();
+  /**
+   * 调用点 id → 该调用点配对边要带的属性（{@code site/file/line/col}）。CALLS 边后置发送时用它补属性；
+   * CALL_RETURN 边则经 {@link CallSite#siteProps} 复用同一份。
+   */
+  private final Map<String, Map<String, Object>> callSitePropsByCallId = new java.util.HashMap<>();
   /** {@link #deferredCalls} 里目标为局部符号的 targetId，收尾时需按 createdMethodIds 复核。 */
   private final java.util.Set<String> localCallTargets = new java.util.HashSet<>();
 
@@ -352,11 +357,18 @@ public final class GraphExtractor {
     final String calleeSymbol;
     final String calledMethodId;
     final String calledReturnId;
+    /** 这条调用/返回配对边的属性（site 等），CALLS 与 CALL_RETURN 共用同一份。 */
+    final Map<String, Object> siteProps;
 
-    CallSite(String calleeSymbol, String calledMethodId, String calledReturnId) {
+    CallSite(
+        String calleeSymbol,
+        String calledMethodId,
+        String calledReturnId,
+        Map<String, Object> siteProps) {
       this.calleeSymbol = calleeSymbol;
       this.calledMethodId = calledMethodId;
       this.calledReturnId = calledReturnId;
+      this.siteProps = siteProps;
     }
   }
 
@@ -789,8 +801,14 @@ public final class GraphExtractor {
       // createDeclaration 真建过 Method 节点（createdMethodIds）才发 CALLS，否则这条边会在写库时
       // 因 `MATCH (b:Method {id})` 落空而被静默丢弃（"端点不在图中"告警）。
       if (localCallTargets.contains(c.get(1)) && !createdMethodIds.contains(c.get(1))) continue;
+      // CALLS 带 site 属性：与 CALL_RETURN 共用同一个调用点 key，供 STACK 的 PUSH 端使用。
       writer.addEdge(
-          GraphModel.REL_CALLS, GraphModel.LABEL_CALLED_METHOD, c.get(0), GraphModel.LABEL_METHOD, c.get(1));
+          GraphModel.REL_CALLS,
+          GraphModel.LABEL_CALLED_METHOD,
+          c.get(0),
+          GraphModel.LABEL_METHOD,
+          c.get(1),
+          callSitePropsByCallId.get(c.get(0)));
     }
   }
 
@@ -803,13 +821,48 @@ public final class GraphExtractor {
   /**
    * Cross-function order (called at the end of {@link #emitRelationships()}).
    *
-   * <p><b>不再建立跨函数的 NEXT 边</b>：NEXT(时序)只表达<b>单个方法体内</b>的事件先后。
-   * 跨函数关系由 {@code CALLS}/{@code METHOD_TO_RETURN}/{@code PARAM_TO_METHOD} 等逻辑边表达，但不再用 NEXT 把
-   * 调用点接到被调方法首事件、或被调方法退出接到调用返回。这样 NEXT 从某方法 {@code ROOT} 条件
-   * 沿可达走时只会留在该函数体内，不会被 NEXT 漏进同文件/其他文件的方法——'按函数限域'才干净。
+   * <p><b>不建立跨函数的 NEXT 边</b>：NEXT(时序)只表达<b>单个方法体内</b>的事件先后。
+   * 跨函数关系由 {@code CALLS}/{@code CALL_RETURN}/{@code METHOD_TO_RETURN}/{@code PARAM_TO_METHOD}
+   * 等逻辑边表达，但不再用 NEXT 把调用点接到被调方法首事件、或被调方法退出接到调用返回。
+   * 这样 NEXT 从某方法 {@code Method} 沿可达走时只会留在该函数体内，'按函数限域'才干净。
+   *
+   * <p>这里补 {@link GraphModel#REL_CALL_RETURN}：把<b>被调方法的每个出口事件</b>接到<b>调用点的
+   * {@code CALLED_RETURN} 槽</b>，并与 {@code CALLS} 共用同一份 {@code site} 属性。两者合起来形成
+   * 「CALLS(进入) … 方法体 NEXT … CALL_RETURN(返回)」的成对路径，供 Cypher 25 的 STACK 约束
+   * （PUSH/POP BALANCED site）校验调用与返回的配对。
+   *
+   * <p>出口事件取 {@link #returnsByMethod}（显式 return/throw 槽）与 {@link #methodExitEvents}
+   * （正常落底的链尾）的并集：以 return/throw 结束的方法体在 {@code BlockBuilder.finish()} 里被
+   * 当作 abruptTail，不会进 methodExitEvents，只靠后者会漏掉最常见的出口。两者都在全部文件 walk
+   * 完之后才完整，所以必须在 {@link #emitRelationships()} 末尾调用。被调方在项目外（无方法体）时
+   * 没有出口事件，自然只有 CALLS。
    */
   private void emitOrderRelationships() {
-    // intentionally no-op: cross-function NEXT is disabled (see method javadoc).
+    for (CallSite cs : callSites) {
+      // 被调方法的所有出口事件：显式 return/throw 槽（returnsByMethod）+ 正常落底的链尾
+      // （methodExitEvents）。二者互补——以 return/throw 结束的方法体在 finish() 里被当作
+      // abruptTail 而不进 methodExitEvents，所以必须再取 returnsByMethod，否则漏掉最常见的出口。
+      // exit id → 起点 label（Method/Value/CalledMethod），用于拼 MERGE 的两端标签。
+      Map<String, String> exits = new LinkedHashMap<>();
+      java.util.List<String> returns = returnsByMethod.get(cs.calleeSymbol);
+      if (returns != null) {
+        for (String r : returns) exits.put(r, GraphModel.LABEL_VALUE);
+      }
+      java.util.List<EventRef> ends = methodExitEvents.get(cs.calleeSymbol);
+      if (ends != null) {
+        for (EventRef end : ends) exits.put(end.id, end.label);
+      }
+      if (exits.isEmpty()) continue;
+      for (Map.Entry<String, String> exit : exits.entrySet()) {
+        writer.addEdge(
+            GraphModel.REL_CALL_RETURN,
+            exit.getValue(),
+            exit.getKey(),
+            GraphModel.LABEL_VALUE,
+            cs.calledReturnId,
+            cs.siteProps);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1831,7 +1884,9 @@ public final class GraphExtractor {
       if (!takenOver && !implicitBodies.isEmpty()) {
         BlockBuilder imb = implicitBodies.pop();
         if (!blockStack.isEmpty() && blockStack.peek() == imb) {
-          blockStack.pop().finish();
+          // 表达式体方法没有真体 BLOCK：隐式体块的链末端就是方法出口，同样登记（methodSymbols
+          // 尚未 pop，故 recordMethodExits 拿到的正是本方法）。
+          recordMethodExits(blockStack.pop().finish());
         }
         isolatedBodies.remove(imb);
       }
@@ -1876,14 +1931,27 @@ public final class GraphExtractor {
       return;
     }
     if (blockStack.isEmpty()) {
-      String m = methodSymbols.isEmpty() ? null : methodSymbols.peek();
-      if (m != null && !m.isEmpty()) {
-        for (Join j : ends) {
-          methodExitEvents.computeIfAbsent(m, k -> new ArrayList<>()).add(new EventRef(j.id, j.label));
-        }
-      }
+      recordMethodExits(ends);
     } else {
       blockStack.peek().pendingJoins.addAll(ends);
+    }
+  }
+
+  /**
+   * 把当前方法体的链末端登记为「方法出口事件」（供 CALL_RETURN 配对）。
+   *
+   * <p>两处调用：真体 BLOCK 退出（{@link #exitBlock}）、表达式体方法的隐式体块退出
+   * （{@link #exit} 里 {@code pop().finish()}）。后者此前只 finish 不登记，导致 Kotlin
+   * {@code fun f() = expr} 这类方法完全没有出口事件，CALL_RETURN 覆盖率因此掉一半。
+   *
+   * <p>局部方法（lambda/匿名对象成员）的 {@code methodSymbols.peek()} 是空串，跳过——它们的
+   * 符号是 per-file 的 {@code local N}，不能作跨文件键。
+   */
+  private void recordMethodExits(List<Join> ends) {
+    String m = methodSymbols.isEmpty() ? null : methodSymbols.peek();
+    if (m == null || m.isEmpty()) return;
+    for (Join j : ends) {
+      methodExitEvents.computeIfAbsent(m, k -> new ArrayList<>()).add(new EventRef(j.id, j.label));
     }
   }
 
@@ -2777,7 +2845,12 @@ public final class GraphExtractor {
   private void enterInvocation(String file, SyntaxTree.Node node, SyntaxTree.Node parent) {
     String symbol = invocationSymbol(node);
     if (symbol == null) return;
-    String id = callSiteId(file, node);
+    // 调用点位置 = 被调名 occurrence 的起点（链式调用时据此区分同一行的多个调用）。
+    // id 与 site 属性都从这一个 range 派生，保证 site 唯一且能还原行列。
+    ScipRange siteRange = callSiteOccurrenceRange(node);
+    String id = runtimeId(project, file, siteRange, null);
+    Map<String, Object> siteProps = callSiteSiteProps(file, siteRange, id);
+    callSitePropsByCallId.put(id, siteProps);
     Map<String, Object> props = new LinkedHashMap<>();
     String dispName;
     if (ScipSymbols.isLocal(symbol)) {
@@ -2914,7 +2987,7 @@ public final class GraphExtractor {
     callChain.add(new EventRef(callReturnId, GraphModel.LABEL_VALUE));
     // Cross-function order: the callee's exit events flow into this call's result.
     if (symbols.containsKey(symbol)) {
-      callSites.add(new CallSite(symbol, id, callReturnId));
+      callSites.add(new CallSite(symbol, id, callReturnId, siteProps));
     }
     // Cross-method return binding: the callee's return slots flow into this call's result.
     if (symbols.containsKey(symbol)) {
@@ -3503,13 +3576,25 @@ public final class GraphExtractor {
     return null;
   }
 
-  /** 调用点的 id：与 {@link #callSiteOccurrenceRange} 同一位置（两者必须一致）。 */
-  private String callSiteId(String file, SyntaxTree.Node node) {
-    return runtimeId(project, file, callSiteOccurrenceRange(node), null);
+  /**
+   * 调用/返回配对边的 {@code site} 属性集合。
+   *
+   * <p>{@code site} 取调用点 id（{@code project::file#line:col}）——它由被调名 occurrence 的起点
+   * 派生，因此**唯一确定一个行列位置**：同一行的链式调用、同方法的多处调用都不会串。同时额外拆出
+   * {@code siteFile/siteLine/siteCol/siteColEnd}，方便不解析字符串也能直接按行列过滤。
+   */
+  private static Map<String, Object> callSiteSiteProps(String file, ScipRange range, String callId) {
+    Map<String, Object> p = new LinkedHashMap<>();
+    p.put("site", callId);
+    p.put("siteFile", file);
+    p.put("siteLine", range == null ? 0 : range.startLine());
+    p.put("siteCol", range == null ? 0 : range.startCharacter());
+    p.put("siteColEnd", range == null ? 0 : range.endCharacter());
+    return p;
   }
 
   /**
-   * 同 {@link #callSiteId}，供 CALLED_RETURN 槽复用同一位置。
+   * 同 {@link #callSiteOccurrenceRange}，供 CALLED_RETURN 槽复用同一位置。
    *
    * <p>仅当被调名 occurrence **严格落在节点跨度之内**（即节点 range 把接收者也包了进来，
    * javac 链式调用就是这样）才改用它的位置；否则沿用节点 range。Kotlin 的

@@ -4326,6 +4326,111 @@ class GraphExtractorTest {
         "METHOD_TO_RETURN 不得反向");
   }
 
+  @Test
+  void callReturnEdgePairsCalleeExitWithUniqueCallSiteKey() {
+    // 被调方法 Foo.baz 有出口 RETURN；调用方 Bar.m 调它（两文件、一次 extractRelationships 收尾）。
+    // 期望：CALLS 与 CALL_RETURN 两端共用同一个 site，且 site 唯一确定调用点行列。
+    SyntaxTree.Node calleeCu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node calleeCls = node("CLASS", 1, def("pkg/Foo#", "IdentifierType", 1));
+    SyntaxTree.Node calleeFun =
+        node("FUN", 2, def("pkg/Foo#baz().", "IdentifierFunctionDefinition", 2));
+    SyntaxTree.Node calleeBody = node("BLOCK", 5);
+    calleeBody.children.add(node("RETURN", 6));
+    calleeFun.children.add(calleeBody);
+    calleeCls.children.add(calleeFun);
+    calleeCu.children.add(calleeCls);
+
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 6);
+    call.children.add(node("OPERATION_REFERENCE", 6,
+        ref("pkg/Foo#baz().", "IdentifierFunction", 6)));
+    SyntaxTree.Node callerCu = kotlinFileWithBody(call);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/Foo#", info(SymbolInformation.Kind.Class, "Foo"));
+    symbols.put("pkg/Foo#baz().", info(SymbolInformation.Kind.Method, "baz"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", calleeCu);
+    extractor.extractFile("Bar.kt", callerCu);
+    extractor.emitRelationships();
+
+    String callId = "kotest::Bar.kt#6:0";
+    String callReturnId = callId + ":CALLED_RETURN";
+    String calleeExit = "kotest::Foo.kt#6:0:RETURN";
+    String calleeMethod = "kotest::pkg/Foo#baz().";
+
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_CALLS, callId, calleeMethod),
+        "CALLS: 调用点 -> 被调方法");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_CALL_RETURN, calleeExit, callReturnId),
+        "CALL_RETURN: 被调出口 -> 调用点返回值，实际边: "
+            + edgesOf(sink, GraphModel.REL_CALL_RETURN));
+
+    Map<String, Object> callsEdge = edgesOf(sink, GraphModel.REL_CALLS).stream()
+        .filter(e -> callId.equals(e.get("_from")) && calleeMethod.equals(e.get("_to")))
+        .findFirst()
+        .orElseThrow();
+    Map<String, Object> callReturnEdge = edgesOf(sink, GraphModel.REL_CALL_RETURN).stream()
+        .filter(e -> calleeExit.equals(e.get("_from")) && callReturnId.equals(e.get("_to")))
+        .findFirst()
+        .orElseThrow();
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> callProps = (Map<String, Object>) callsEdge.get("_props");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> returnProps = (Map<String, Object>) callReturnEdge.get("_props");
+    assertTrue(callProps != null && !callProps.isEmpty(), "CALLS 必须带 site 属性");
+    assertTrue(returnProps != null && !returnProps.isEmpty(), "CALL_RETURN 必须带 site 属性");
+    assertEquals(callId, callProps.get("site"), "site = 唯一调用点 id（编码 file#line:col）");
+    assertEquals(callProps.get("site"), returnProps.get("site"), "进入与返回共用同一个 site");
+    assertEquals("Bar.kt", returnProps.get("siteFile"));
+    assertEquals(6, returnProps.get("siteLine"));
+    assertEquals(0, returnProps.get("siteCol"));
+  }
+
+  @Test
+  void expressionBodyMethodContributesCallReturnExit() {
+    // Kotlin `fun baz() = <expr>`（表达式体、无 BLOCK）：隐式体块的链尾同样要被登记为出口，
+    // 否则这类方法的每个调用都没有 CALL_RETURN，STACK 的 POP 端就大面积缺失。
+    SyntaxTree.Node calleeCu = node("COMPILATION_UNIT", 0);
+    SyntaxTree.Node calleeCls = node("CLASS", 1, def("pkg/Foo#", "IdentifierType", 1));
+    SyntaxTree.Node calleeFun =
+        node("FUN", 2, def("pkg/Foo#baz().", "IdentifierFunctionDefinition", 2));
+    calleeFun.children.add(
+        node("INT_LITERAL", 3, ref("pkg/Foo#LITERAL", "IdentifierConstant", 3)));
+    calleeCls.children.add(calleeFun);
+    calleeCu.children.add(calleeCls);
+
+    SyntaxTree.Node call = node("CALL_EXPRESSION", 6);
+    call.children.add(node("OPERATION_REFERENCE", 6,
+        ref("pkg/Foo#baz().", "IdentifierFunction", 6)));
+    SyntaxTree.Node callerCu = kotlinFileWithBody(call);
+
+    Map<String, SymbolInformation> symbols = new LinkedHashMap<>();
+    symbols.put("pkg/A#", info(SymbolInformation.Kind.Class, "A"));
+    symbols.put("pkg/A#f().", info(SymbolInformation.Kind.Method, "f"));
+    symbols.put("pkg/Foo#", info(SymbolInformation.Kind.Class, "Foo"));
+    symbols.put("pkg/Foo#baz().", info(SymbolInformation.Kind.Method, "baz"));
+
+    MemorySink sink = new MemorySink();
+    GraphExtractor extractor = new GraphExtractor(sink, "kotest", symbols);
+    extractor.extractFile("Foo.kt", calleeCu);
+    extractor.extractFile("Bar.kt", callerCu);
+    extractor.emitRelationships();
+
+    String callId = "kotest::Bar.kt#6:0";
+    String callReturnId = callId + ":CALLED_RETURN";
+    assertTrue(
+        edgesOf(sink, GraphModel.REL_CALL_RETURN).stream()
+            .anyMatch(e -> callReturnId.equals(e.get("_to"))),
+        "表达式体方法也要产出 CALL_RETURN，实际边: "
+            + edgesOf(sink, GraphModel.REL_CALL_RETURN));
+  }
+
 
   @Test
   void kotlinPropertyAccessStillEmitsRefDespiteDualOccurrence() {
