@@ -1204,11 +1204,13 @@ class GraphExtractorTest {
             .toList();
     assertEquals(1, calledReturns.size(), "one calledReturn for the call");
     String callReturnId = (String) calledReturns.get(0).get("_id");
+    // 排除每个方法都会合成的“统一出口槽”（id 以 :RETURN_EXIT 结尾），只看显式 return 槽。
     List<Map<String, Object>> returnSlots =
         nodesOf(sink, GraphModel.LABEL_VALUE).stream()
             .filter(v -> GraphModel.VALUE_KIND_RETURN.equals(v.get("kind")))
+            .filter(v -> !String.valueOf(v.get("_id")).endsWith(":RETURN_EXIT"))
             .toList();
-    assertEquals(1, returnSlots.size(), "one return slot in the callee");
+    assertEquals(1, returnSlots.size(), "one explicit return slot in the callee");
     String returnSlotId = (String) returnSlots.get(0).get("_id");
     assertTrue(
         flowsTo.test(returnSlotId, callReturnId),
@@ -4359,6 +4361,7 @@ class GraphExtractorTest {
 
     String callId = "kotest::Bar.kt#6:0";
     String callReturnId = callId + ":CALLED_RETURN";
+    // 被调方法有显式 return：CALL_RETURN 的源端直接用它的 RETURN 槽（kind=RETURN）。
     String calleeExit = "kotest::Foo.kt#6:0:RETURN";
     String calleeMethod = "kotest::pkg/Foo#baz().";
 
@@ -4367,7 +4370,7 @@ class GraphExtractorTest {
         "CALLS: 调用点 -> 被调方法");
     assertTrue(
         hasEdge(sink, GraphModel.REL_CALL_RETURN, calleeExit, callReturnId),
-        "CALL_RETURN: 被调出口 -> 调用点返回值，实际边: "
+        "CALL_RETURN: RETURN 出口 -> CALLED_RETURN，实际边: "
             + edgesOf(sink, GraphModel.REL_CALL_RETURN));
 
     Map<String, Object> callsEdge = edgesOf(sink, GraphModel.REL_CALLS).stream()
@@ -4424,10 +4427,23 @@ class GraphExtractorTest {
 
     String callId = "kotest::Bar.kt#6:0";
     String callReturnId = callId + ":CALLED_RETURN";
+    // 合成出口槽：在方法声明位置（Foo.kt 2:0）合成的 kind=RETURN 节点。
+    String syntheticExit = "kotest::Foo.kt#2:0:RETURN_EXIT";
     assertTrue(
-        edgesOf(sink, GraphModel.REL_CALL_RETURN).stream()
-            .anyMatch(e -> callReturnId.equals(e.get("_to"))),
-        "表达式体方法也要产出 CALL_RETURN，实际边: "
+        hasNode(sink, GraphModel.LABEL_VALUE, syntheticExit), "表达式体方法要有合成出口槽");
+    assertTrue(
+        nodesOf(sink, GraphModel.LABEL_VALUE).stream()
+            .anyMatch(
+                n ->
+                    syntheticExit.equals(n.get("_id"))
+                        && GraphModel.VALUE_KIND_RETURN.equals(n.get("kind"))),
+        "合成出口槽 kind=RETURN");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_NEXT, "kotest::Foo.kt#3:0:LITERAL", syntheticExit),
+        "表达式体的链尾经 NEXT 接到合成出口");
+    assertTrue(
+        hasEdge(sink, GraphModel.REL_CALL_RETURN, syntheticExit, callReturnId),
+        "CALL_RETURN: 合成 RETURN 出口 -> CALLED_RETURN，实际边: "
             + edgesOf(sink, GraphModel.REL_CALL_RETURN));
   }
 

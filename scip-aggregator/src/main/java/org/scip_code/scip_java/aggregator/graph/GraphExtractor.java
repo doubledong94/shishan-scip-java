@@ -200,6 +200,10 @@ public final class GraphExtractor {
   private final java.util.List<String[]> pendingLocalCallNames = new java.util.ArrayList<>();
   // Cross-method binding: callee method symbol → its return-slot runtime ids.
   private final Map<String, java.util.List<String>> returnsByMethod = new java.util.HashMap<>();
+  // 全局方法符号 → 其声明所在的 file / range。用于给「没有显式 return 的方法」合成统一出口槽
+  // （kind=RETURN），保证 CALL_RETURN 的源恒为 RETURN。
+  private final Map<String, String> methodFile = new java.util.HashMap<>();
+  private final Map<String, ScipRange> methodDefRange = new java.util.HashMap<>();
   // Local variables get per-file SCIP symbols ("local N"); map (file, localSymbol) → source name.
   private final Map<String, Map<String, String>> localNamesByFile = new java.util.HashMap<>();
   // Last-write data-flow scopes: one frame per method / per condition branch. Branch entry copies
@@ -349,9 +353,16 @@ public final class GraphExtractor {
   // 导致 else 分支的 ELSE 边错位——见 walkConditionChildren）。本条件自身 id 由 enterCondition 压入
   // conds 作用域栈，不再依赖独立全局。
   private final Deque<EventRef> pendingBranchStartFrom = new ArrayDeque<>();
-  // Cross-function order: callee symbol → its body's first / exit events.
+  // Cross-function order: callee symbol → its body's first events.
   private final Map<String, java.util.List<EventRef>> methodFirstEvents = new java.util.HashMap<>();
-  private final Map<String, java.util.List<EventRef>> methodExitEvents = new java.util.HashMap<>();
+  /**
+   * 「没有显式 return 的方法」的统一出口槽：symbol → 合成的 kind=RETURN Value id。
+   *
+   * <p>有显式 return 的方法不合成——直接用它的每个 RETURN 槽（它们本就在 NEXT 链上）。
+   * 合成槽会经 NEXT 接到方法体的每个链尾，于是同样能从 {@code Method} 沿 NEXT 走到。
+   * 这样 {@code CALL_RETURN} 的源端恒为 {@code RETURN}、目标端恒为 {@code CALLED_RETURN}。
+   */
+  private final Map<String, String> methodExitSlot = new java.util.HashMap<>();
   // Call sites collected for the cross-function order post-pass.
   private static final class CallSite {
     final String calleeSymbol;
@@ -826,38 +837,35 @@ public final class GraphExtractor {
    * 等逻辑边表达，但不再用 NEXT 把调用点接到被调方法首事件、或被调方法退出接到调用返回。
    * 这样 NEXT 从某方法 {@code Method} 沿可达走时只会留在该函数体内，'按函数限域'才干净。
    *
-   * <p>这里补 {@link GraphModel#REL_CALL_RETURN}：把<b>被调方法的每个出口事件</b>接到<b>调用点的
+   * <p>这里补 {@link GraphModel#REL_CALL_RETURN}：把<b>被调方法的统一出口槽</b>接入到<b>调用点的
    * {@code CALLED_RETURN} 槽</b>，并与 {@code CALLS} 共用同一份 {@code site} 属性。两者合起来形成
    * 「CALLS(进入) … 方法体 NEXT … CALL_RETURN(返回)」的成对路径，供 Cypher 25 的 STACK 约束
    * （PUSH/POP BALANCED site）校验调用与返回的配对。
    *
-   * <p>出口事件取 {@link #returnsByMethod}（显式 return/throw 槽）与 {@link #methodExitEvents}
-   * （正常落底的链尾）的并集：以 return/throw 结束的方法体在 {@code BlockBuilder.finish()} 里被
-   * 当作 abruptTail，不会进 methodExitEvents，只靠后者会漏掉最常见的出口。两者都在全部文件 walk
-   * 完之后才完整，所以必须在 {@link #emitRelationships()} 末尾调用。被调方在项目外（无方法体）时
-   * 没有出口事件，自然只有 CALLS。
+   * <p>源端恒为 {@literal :Value {kind:'RETURN'}}、目标端恒为 {@literal :Value
+   * {kind:'CALLED_RETURN'}}。出口来源：
+   *
+   * <ul>
+   *   <li>有显式 return 的方法：每个 {@code RETURN} 槽发一条（它们本来就在 NEXT 链上，可从
+   *       {@code Method} 沿 NEXT 走到）；
+   *   <li>没有显式 return 的方法：用 {@link #ensureMethodExitSlot} 合成一个 {@code RETURN} 出口槽，
+   *       并把方法体的每个链尾经 NEXT 接到它（同样可从 {@code Method} 走到）。
+   * </ul>
+   *
+   * 被调方在项目外（无方法体）时没有任何出口，自然只有 CALLS。
    */
   private void emitOrderRelationships() {
     for (CallSite cs : callSites) {
-      // 被调方法的所有出口事件：显式 return/throw 槽（returnsByMethod）+ 正常落底的链尾
-      // （methodExitEvents）。二者互补——以 return/throw 结束的方法体在 finish() 里被当作
-      // abruptTail 而不进 methodExitEvents，所以必须再取 returnsByMethod，否则漏掉最常见的出口。
-      // exit id → 起点 label（Method/Value/CalledMethod），用于拼 MERGE 的两端标签。
-      Map<String, String> exits = new LinkedHashMap<>();
+      java.util.List<String> slots = new ArrayList<>();
       java.util.List<String> returns = returnsByMethod.get(cs.calleeSymbol);
-      if (returns != null) {
-        for (String r : returns) exits.put(r, GraphModel.LABEL_VALUE);
-      }
-      java.util.List<EventRef> ends = methodExitEvents.get(cs.calleeSymbol);
-      if (ends != null) {
-        for (EventRef end : ends) exits.put(end.id, end.label);
-      }
-      if (exits.isEmpty()) continue;
-      for (Map.Entry<String, String> exit : exits.entrySet()) {
+      if (returns != null) slots.addAll(returns);
+      String synthetic = methodExitSlot.get(cs.calleeSymbol);
+      if (synthetic != null) slots.add(synthetic);
+      for (String slot : slots) {
         writer.addEdge(
             GraphModel.REL_CALL_RETURN,
-            exit.getValue(),
-            exit.getKey(),
+            GraphModel.LABEL_VALUE,
+            slot,
             GraphModel.LABEL_VALUE,
             cs.calledReturnId,
             cs.siteProps);
@@ -1884,9 +1892,9 @@ public final class GraphExtractor {
       if (!takenOver && !implicitBodies.isEmpty()) {
         BlockBuilder imb = implicitBodies.pop();
         if (!blockStack.isEmpty() && blockStack.peek() == imb) {
-          // 表达式体方法没有真体 BLOCK：隐式体块的链末端就是方法出口，同样登记（methodSymbols
-          // 尚未 pop，故 recordMethodExits 拿到的正是本方法）。
-          recordMethodExits(blockStack.pop().finish());
+          // 表达式体方法没有真体 BLOCK：在方法退出时补统一出口槽（methodSymbols 尚未 pop，
+          // 故 ensureMethodExitSlot 拿到的正是本方法），并把隐式体链尾经 NEXT 接过去。
+          ensureMethodExitSlot(blockStack.pop().finish());
         }
         isolatedBodies.remove(imb);
       }
@@ -1931,27 +1939,46 @@ public final class GraphExtractor {
       return;
     }
     if (blockStack.isEmpty()) {
-      recordMethodExits(ends);
+      ensureMethodExitSlot(ends);
     } else {
       blockStack.peek().pendingJoins.addAll(ends);
     }
   }
 
   /**
-   * 把当前方法体的链末端登记为「方法出口事件」（供 CALL_RETURN 配对）。
+   * 给「没有显式 return 的方法」合成**统一出口槽**（`kind=RETURN`），供 {@code CALL_RETURN}
+   * 的源端使用；并把方法体的每个链尾（{@code ends}）经 NEXT 接到它，使其可被 Next 链走到。
    *
    * <p>两处调用：真体 BLOCK 退出（{@link #exitBlock}）、表达式体方法的隐式体块退出
-   * （{@link #exit} 里 {@code pop().finish()}）。后者此前只 finish 不登记，导致 Kotlin
-   * {@code fun f() = expr} 这类方法完全没有出口事件，CALL_RETURN 覆盖率因此掉一半。
-   *
-   * <p>局部方法（lambda/匿名对象成员）的 {@code methodSymbols.peek()} 是空串，跳过——它们的
-   * 符号是 per-file 的 {@code local N}，不能作跨文件键。
+   * （{@link #exit} 里 {@code pop().finish()}）。局部方法（lambda/匿名对象成员）的
+   * {@code methodSymbols.peek()} 是空串，跳过——它们的符号是 per-file 的 `local N`，不能作跨文件键。
    */
-  private void recordMethodExits(List<Join> ends) {
+  private void ensureMethodExitSlot(List<Join> ends) {
     String m = methodSymbols.isEmpty() ? null : methodSymbols.peek();
-    if (m == null || m.isEmpty()) return;
-    for (Join j : ends) {
-      methodExitEvents.computeIfAbsent(m, k -> new ArrayList<>()).add(new EventRef(j.id, j.label));
+    if (m == null || m.isEmpty() || methodExitSlot.containsKey(m)) return;
+    // 有显式 return 的方法不合成：直接用它的 RETURN 槽（已在 NEXT 链上，source kind 也是 RETURN）。
+    java.util.List<String> explicit = returnsByMethod.get(m);
+    if (explicit != null && !explicit.isEmpty()) return;
+    String file = methodFile.getOrDefault(m, "");
+    ScipRange range = methodDefRange.get(m);
+    String id = runtimeId(project, file, range, "RETURN_EXIT");
+    Map<String, Object> props = new LinkedHashMap<>();
+    props.put("name", "return");
+    props.put("symbol", m);
+    props.put("file", file);
+    props.put("line", range == null ? 0 : range.startLine());
+    props.put("col", range == null ? 0 : range.startCharacter());
+    props.put("colEnd", range == null ? 0 : range.endCharacter());
+    props.put("kind", GraphModel.VALUE_KIND_RETURN);
+    props.put("access", "write");
+    writer.addNode(GraphModel.LABEL_VALUE, id, props);
+    methodExitSlot.put(m, id);
+    // 接到方法体链尾：方法体正常落到底的每个末端 → 合成出口。空方法体没有 ends，节点仅作配对出口。
+    if (ends != null) {
+      for (Join end : ends) {
+        writer.addEdge(
+            GraphModel.REL_NEXT, end.label, end.id, GraphModel.LABEL_VALUE, id);
+      }
     }
   }
 
@@ -1989,6 +2016,8 @@ public final class GraphExtractor {
       }
       writer.addNode(GraphModel.LABEL_METHOD, id, props);
       inProjectMethodIds.add(id);
+      methodFile.put(symbol, file);
+      if (def.range != null) methodDefRange.put(symbol, def.range);
       methodSymbols.push(symbol);
       scopeStack.push(new String[] {id, GraphModel.LABEL_METHOD});
     } else {
