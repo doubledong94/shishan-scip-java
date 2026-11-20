@@ -2958,6 +2958,9 @@ public final class GraphExtractor {
       argProps.put("col", rangeCol(arg));
       argProps.put("colEnd", rangeColEnd(arg));
       argProps.put("kind", GraphModel.VALUE_KIND_CALLED_PARAM);
+      // 调用点身份：同一调用的所有实参槽与它的 CALLED_RETURN 共用这个 site（= CalledMethod.id）。
+      // 供 STACK 的 key 匹配（PUSH 在 CALLED_PARAM、POP 在 CALLED_RETURN）。
+      argProps.put("site", id);
       writer.addNode(GraphModel.LABEL_VALUE, valueId, argProps);
       // 槽**不进 callChain**：它已在 enterInvocation 里经 pendingArgSlots 登记，会在该实参
       // 子树 exit 时入链。留在 callChain 会导致 exit 时再入一次（重复的 NEXT 边）。
@@ -3003,6 +3006,8 @@ public final class GraphExtractor {
     retProps.put("col", rangeCol(node));
     retProps.put("colEnd", rangeColEnd(node));
     retProps.put("kind", GraphModel.VALUE_KIND_CALLED_RETURN);
+    // 与实参槽共用同一调用点 site，供 STACK key 配对。
+    retProps.put("site", id);
     writer.addNode(GraphModel.LABEL_VALUE, callReturnId, retProps);
     // METHOD_TO_RETURN：调用点 → 本调用产出的返回值（数据出调用）。
     // 与 PARAM_TO_METHOD 拼成同向链：CALLED_PARAM → CalledMethod → CALLED_RETURN。
