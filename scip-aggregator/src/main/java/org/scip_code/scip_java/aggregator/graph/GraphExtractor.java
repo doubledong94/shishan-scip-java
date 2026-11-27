@@ -714,6 +714,8 @@ public final class GraphExtractor {
       }
     }
     emitOrderRelationships();
+    emitReturnsEdges();
+    emitCallSiteInProjectFlags();
     emitLocalTypeLinks();
     emitExternalMethodTargets();
   }
@@ -870,6 +872,41 @@ public final class GraphExtractor {
             cs.calledReturnId,
             cs.siteProps);
       }
+    }
+  }
+
+  /**
+   * 声明层直达边 {@code (:Method)-[:RETURNS]->(:Value{kind:'RETURN'})}：方法的 return/出口槽 → 方法节点。
+   * 显式 return 槽取自 {@link #returnsByMethod}；无显式 return 的方法连其合成出口槽
+   * {@link #methodExitSlot}。这样查“某函数的返回节点”只需一跳，不必 `NEXT*` 枚举整个方法体。
+   */
+  private void emitReturnsEdges() {
+    for (Map.Entry<String, java.util.List<String>> e : returnsByMethod.entrySet()) {
+      String methodId = declId(project, "", e.getKey());
+      for (String retId : e.getValue()) {
+        writer.addEdge(
+            GraphModel.REL_RETURNS, GraphModel.LABEL_METHOD, methodId, GraphModel.LABEL_VALUE, retId);
+      }
+    }
+    for (Map.Entry<String, String> e : methodExitSlot.entrySet()) {
+      String methodId = declId(project, "", e.getKey());
+      writer.addEdge(
+          GraphModel.REL_RETURNS, GraphModel.LABEL_METHOD, methodId, GraphModel.LABEL_VALUE, e.getValue());
+    }
+  }
+
+  /**
+   * 给 {@code CalledMethod} 节点标记 {@code inProject}：被调方法是否是**本项目内、有方法体**的方法。
+   * 供 QPP 里判断“这个调用能不能进入后返回”（外部依赖没有 CALL_RETURN，进入即断）。
+   */
+  private void emitCallSiteInProjectFlags() {
+    for (java.util.List<String> c : deferredCalls) {
+      String callId = c.get(0);
+      String targetId = c.get(1);
+      boolean inProject = inProjectMethodIds.contains(targetId) || createdMethodIds.contains(targetId);
+      Map<String, Object> p = new LinkedHashMap<>();
+      p.put("inProject", inProject);
+      writer.addNode(GraphModel.LABEL_CALLED_METHOD, callId, p);
     }
   }
 

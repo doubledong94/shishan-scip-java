@@ -38,6 +38,8 @@ public final class GraphModel {
    */
   public static final String REL_DEFINES = "DEFINES";
   public static final String REL_HAS_PARAM = "HAS_PARAM";
+  /** {@code (:Method)-[:RETURNS]->(:Value{kind:'RETURN'})}：方法的 return/出口槽（显式 return 槽或合成的 RETURN_EXIT）。 */
+  public static final String REL_RETURNS = "RETURNS";
   public static final String REL_EXTENDS = "EXTENDS";
   public static final String REL_IMPLEMENTS = "IMPLEMENTS";
   public static final String REL_OVERRIDES = "OVERRIDES";
